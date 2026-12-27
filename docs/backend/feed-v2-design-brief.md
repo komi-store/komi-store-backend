@@ -4,10 +4,11 @@ Status: decision-ready, owner review required before implementation.
 Author basis: research synthesis (ranking algorithms, velocity signal, GitHub API limits, rotation/coverage, analytics product) + verification against the live tree (backend feed subsystem, ranking, workers, migrations, Hikari config; Python fetcher `db_writer.py` + `fetch_all_categories.py`).
 Scope: design document, not code. Nothing here is built yet. Package namespace is `zed.rainxch.githubstore`.
 
-**Update, December 2026.** Built and running since June. Production showed two decisions below to be wrong, and the code no longer follows them:
+**Update, December 2026.** Built and running since June. Production showed three decisions below to be wrong, and the code no longer follows them:
 
 - §4c, cooldown on the base only. The largest projects gain the most stars every day, so momentum never faded for them: 82 Android apps were in the feed on all 192 days, and the first 20 were 97 to 99% the same from one day to the next. Cooldown now covers the whole score.
-- §4c/§7, a lifetime `shown_count`. After months it is large for every good repo and says nothing. Old showings now fade with a 14-day time constant, and only the first 50 places count as shown.
+- §4c/§7, a lifetime `shown_count`. After months it is large for every good repo and says nothing. Old showings now fade with a 14-day time constant, and only the first 50 places count as shown. `FLOOR` went from 0.5 to 0.6 to keep the weaker days closer to the others.
+- §4d, rank the whole eligible set. It grew from about 2,000 repos to between 9,000 and 38,000 per platform, and the 5,000 limit kept the oldest ids. A build now ranks the best 5,000 by `search_score`, so repos below that no longer surface.
 
 **Verification note (read first).** Two live-code facts shape this whole design and were checked, not assumed:
 

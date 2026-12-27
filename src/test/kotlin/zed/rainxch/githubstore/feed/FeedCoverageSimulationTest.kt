@@ -102,8 +102,8 @@ class FeedCoverageSimulationTest {
         )
     }
 
-    // The largest projects also gain the most stars, every day. For six months
-    // that alone kept the same ones on top.
+    // The largest projects also gain the most stars every day. They must still
+    // make room for others.
     @Test
     fun `the top of the feed changes every day although growth does not`() {
         val lastShown = HashMap<Long, Int>()
@@ -131,7 +131,7 @@ class FeedCoverageSimulationTest {
             ranked.take(20).map { it.id }.toSet()
         }
         val kept = tops.zipWithNext { a, b -> a.intersect(b).size }
-        assertTrue(kept.max() <= 4, "top 20 kept from one day to the next: $kept")
-        assertTrue(tops.flatten().toSet().size >= 100, "only ${tops.flatten().toSet().size} repos led the feed in 30 days")
+        assertTrue(kept.max() <= 1, "top 20 kept from one day to the next: $kept")
+        assertTrue(tops.flatten().toSet().size >= 200, "only ${tops.flatten().toSet().size} repos led the feed in 30 days")
     }
 }

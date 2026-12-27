@@ -99,17 +99,16 @@ class FeedRankScorerTest {
     }
 
     @Test
-    fun `the fastest-growing project steps back after it was shown`() {
-        val pool = (3L..40L).map { input(it, starVel = it.toDouble(), stars = 1000 * it) }
-        val giant = input(1, starVel = 1000.0, stars = 150_000, daysSinceRelease = 5.0)
-        val runnerUp = input(2, starVel = 100.0, stars = 20_000, daysSinceRelease = 5.0)
-
-        assertEquals(1L, FeedRankScorer.rank(pool + giant + runnerUp).first().id)
-
-        val shownYesterday = giant.copy(daysSinceShown = 1, shownCount = 1.0)
-        val ranked = FeedRankScorer.rank(pool + shownYesterday + runnerUp).map { it.id }
-        assertEquals(2L, ranked.first())
-        assertTrue(ranked.indexOf(1L) >= 5, "shown yesterday, still at ${ranked.indexOf(1L)}")
+    fun `cooldown covers the whole score, growth included`() {
+        val fresh = input(1, starVel = 1000.0, stars = 150_000, daysSinceRelease = 5.0)
+        val shown = fresh.copy(id = 2, daysSinceShown = 1, shownCount = 1.0)
+        val others = (3L..40L).map { input(it, starVel = it.toDouble(), stars = 1000 * it) }
+        val ranked = FeedRankScorer.rank(others + fresh + shown).associateBy { it.id }
+        val f = ranked.getValue(1)
+        val s = ranked.getValue(2)
+        assertTrue(f.momentum > 0.5, "the project must be growing fast for this to mean anything")
+        assertTrue(s.cooldown < 1.0)
+        assertEquals(s.cooldown * f.key, s.key, 1e-9)
     }
 
     @Test

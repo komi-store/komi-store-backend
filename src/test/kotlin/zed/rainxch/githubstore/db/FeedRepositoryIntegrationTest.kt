@@ -58,6 +58,9 @@ class FeedRepositoryIntegrationTest {
         // tearDown to stop (Ryuk is the backstop, but don't rely on it alone).
         container = PostgreSQLContainer("postgres:17-alpine")
         container!!.start()
+        // Exposed caches the manager per thread, so without this the first
+        // transaction goes to the previous test's stopped container.
+        TransactionManager.resetCurrent(null)
         Database.connect(
             url = container!!.jdbcUrl,
             driver = "org.postgresql.Driver",

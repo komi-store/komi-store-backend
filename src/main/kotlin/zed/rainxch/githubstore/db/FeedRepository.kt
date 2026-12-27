@@ -73,7 +73,7 @@ class FeedRepository {
     // ── feed-v2: single eligible-set selection (replaces the four capped pools) ──
 
     /**
-     * The whole eligible quality pool for feed-v2, in one query. Unlike the four
+     * The eligible quality pool for feed-v2, in one query. Unlike the four
      * capped pools above (each a top-N along one axis, so coverage is bounded by
      * union(top-N) ≪ the eligible set), this applies the binary quality gate and
      * returns the best [limit] passing repos by search_score, so cooldown can
@@ -220,7 +220,8 @@ class FeedRepository {
      * gate as the feed build) so the numerators stay consistent with
      * eligibleCount — a repo surfaced earlier but since archived/stale must not
      * inflate coverageRatio past 1.0:
-     *  - coverageRatio   = currently-eligible repos surfaced in the last 14d / eligible set
+     *  - coverageRatio   = currently-eligible repos surfaced in the last 14d / repos a
+     *    build ranks (the eligible set, up to FEED_ELIGIBLE_LIMIT)
      *  - surfacedOnce30d = eligible repos shown exactly once and not since (the
      *    "one-shot then vanished" failure the brief warns about)
      *  - eliteShareTop10 = concentration of total exposure among the 10 most-shown
@@ -290,7 +291,9 @@ class FeedRepository {
                 platform = exposurePlatform,
                 eligibleCount = eligibleCount,
                 distinctSurfaced14d = distinctSurfaced14d,
-                coverageRatio = if (eligibleCount > 0) distinctSurfaced14d.toDouble() / eligibleCount else 0.0,
+                coverageRatio = if (eligibleCount > 0) {
+                    distinctSurfaced14d.toDouble() / minOf(eligibleCount, FEED_ELIGIBLE_LIMIT.toLong())
+                } else 0.0,
                 surfacedOnce30d = surfacedOnce30d,
                 eliteShareTop10 = if (totalShows > 0) top10Shows.toDouble() / totalShows else 0.0,
             )
@@ -305,8 +308,8 @@ class FeedRepository {
     }
 
     // Shared eligibility gate (brief §4a). One `?` for the stale-window days.
-    // Both eligiblePool (feed build) and coverageStats (the metric denominator)
-    // build their WHERE from this so the two can never disagree.
+    // Both eligiblePool (feed build) and coverageStats build their WHERE from
+    // this so the two can never disagree on which repos pass.
     private fun eligibleGateWhere(platformColumn: String?): String = buildString {
         append("r.archived = FALSE")
         append(" AND (r.stars > 0 OR r.download_count > 0)")

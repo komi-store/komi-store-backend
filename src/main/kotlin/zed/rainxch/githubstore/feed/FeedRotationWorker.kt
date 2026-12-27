@@ -17,7 +17,7 @@ import kotlin.time.Duration.Companion.minutes
  * Touches every feed variant (the all-platform feed plus the four platforms)
  * once per UTC day so its cooldown ages even when no real request — and no
  * external offline-cache cron — hit it that day. The build itself
- * (FeedService.buildV2) does the placed-only, day-gated exposure write; this
+ * (FeedService.buildV2) does the day-gated exposure write; this
  * worker only guarantees the build happens. It is the design brief's §7 "daily
  * sweep" alternative to a request-triggered-only write: without it, a low-traffic
  * platform's rotation silently freezes (brief §7 / §11, "never-requested
@@ -40,9 +40,9 @@ class FeedRotationWorker(
     private val log = LoggerFactory.getLogger(FeedRotationWorker::class.java)
     private val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
 
-    // Lands after VelocityAggregationWorker (30m) so the first build of the day
-    // ranks on fresh velocity. Correctness does not depend on it — the day-gate
-    // makes any firing time safe — it only avoids ranking on stale momentum.
+    // After VelocityAggregationWorker (30m), so a restart late in the day still
+    // ranks on fresh velocity. Correctness does not depend on it: the day-gate
+    // makes any firing time safe.
     private val startupDelay = 35.minutes
     private val cycleInterval = 24.hours
 

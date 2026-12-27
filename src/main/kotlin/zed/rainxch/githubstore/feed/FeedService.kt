@@ -70,15 +70,8 @@ class FeedService(private val feedRepository: FeedRepository) {
         return buildLock.withLock {
             cache[key]?.let { if (!it.isStale()) return it }
 
-            // cache[key] is day-scoped (the key carries the date), so a non-null
-            // entry here can only be today's stale rebuild — NOT the first build
-            // of this UTC day. The first build is the only one that ages cooldown
-            // and writes exposure (brief §7); intraday rebuilds must stay
-            // set-stable, which the eligiblePool today-mask guarantees.
-            val firstBuildOfDay = cache[key] == null
-
             val assembled =
-                if (FeatureFlags.feedV2Ranking) buildV2(platform, day, firstBuildOfDay)
+                if (FeatureFlags.feedV2Ranking) buildV2(platform, day)
                 else buildLegacy(platform, day)
 
             cache[key] = assembled
@@ -94,7 +87,7 @@ class FeedService(private val feedRepository: FeedRepository) {
     // ranking (no seed shuffle). Velocity is null until history matures, which
     // FeedRankScorer treats as zero momentum → ranking falls back to the
     // popularity+recency base, so the feed is never empty during cold start.
-    private suspend fun buildV2(platform: String?, day: LocalDate, firstBuildOfDay: Boolean): AssembledFeed {
+    private suspend fun buildV2(platform: String?, day: LocalDate): AssembledFeed {
         val todayEpochDay = day.toEpochDay().toInt()
         val eligible = feedRepository.eligiblePool(platform, todayEpochDay)
         val (packages, installers) = eligible.partition { it.repo.isListedForPackage(platform) }
@@ -107,17 +100,18 @@ class FeedService(private val feedRepository: FeedRepository) {
         val shownIds = items.take(FEED_SHOWN_SIZE).map { it.id } +
             withPackages.take(FEED_SHOWN_SIZE).map { it.id }.filter { it in packageIds }
 
-        if (firstBuildOfDay && shownIds.isNotEmpty()) {
-            // First-build-of-day-gated. The DB upsert also guards on last_shown <
-            // today, so a mid-day restart can't double-count. Never surfaced — a
-            // failure logs and the feed still serves.
+        if (shownIds.isNotEmpty()) {
+            // On every build, because the day's velocity lands after the first one
+            // and can lift other repos to the top. The upsert skips repos already
+            // recorded today, so nothing counts twice. Never surfaced — a failure
+            // logs and the feed still serves.
             runCatching { feedRepository.recordExposure(platform, shownIds, todayEpochDay) }
                 .onFailure { log.warn("recordExposure failed for platform={} (feed still served)", platform ?: "all", it) }
         }
 
         log.info(
-            "Feed v2 assembled: key={}:{} eligible={} packages={} placed={} firstBuild={}",
-            platform ?: "all", day, eligible.size, packages.size, items.size, firstBuildOfDay,
+            "Feed v2 assembled: key={}:{} eligible={} packages={} placed={}",
+            platform ?: "all", day, eligible.size, packages.size, items.size,
         )
         return AssembledFeed(
             items = items,
@@ -194,8 +188,9 @@ data class FeedPage(
 // re-query identical data; slower would let same-day releases sit unseen.
 private const val REFRESH_INTERVAL_MS = 3 * 60 * 60 * 1000L
 
-// Distinct daily feed slots assembled per platform. The eligible set (~1–3k) is
-// much larger, which is what lets cooldown rotate the catalog across days.
+// Distinct daily feed slots assembled per platform. The ranked pool
+// (FEED_ELIGIBLE_LIMIT) is much larger, which is what lets cooldown rotate the
+// catalog across days.
 private const val FEED_TARGET_SIZE = 500
 
 // How far down the feed a repo still counts as shown. Few people scroll past
