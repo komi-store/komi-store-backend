@@ -7,6 +7,8 @@ import kotlin.test.assertFalse
 
 class WindowsPackageTest {
 
+    private val json = Json { encodeDefaults = true }
+
     private fun repo(name: String, windows: Boolean = false, macos: Boolean = false, pkg: String? = null) = RepoResponse(
         id = 1,
         name = name,
@@ -63,7 +65,7 @@ class WindowsPackageTest {
 
     @Test
     fun `the package itself is never sent`() {
-        val json = Json { encodeDefaults = true }.encodeToString(RepoResponse.serializer(), zipOnly)
-        assertFalse("windowsPackage" in json, json)
+        val body = json.encodeToString(RepoResponse.serializer(), zipOnly)
+        assertFalse("windowsPackage" in body, body)
     }
 }
