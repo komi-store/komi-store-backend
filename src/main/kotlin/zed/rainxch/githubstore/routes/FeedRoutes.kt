@@ -28,7 +28,7 @@ fun Route.feedRoutes(feedService: FeedService, repoRatings: RepoRatings) {
         val page = (call.request.queryParameters["page"]?.toIntOrNull() ?: 1).coerceIn(1, MAX_PAGE)
         val limit = (call.request.queryParameters["limit"]?.toIntOrNull() ?: 20).coerceIn(1, 50)
 
-        val result = feedService.page(platform, page, limit)
+        val result = feedService.page(platform, page, limit, windowsPackages = call.asksForWindowsPackages())
 
         // max-age 900 serves browsers/proxies; the app ignores it (no
         // HttpCache plugin client-side) and keys its own CacheManager on the

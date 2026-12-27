@@ -7,6 +7,9 @@ import org.jetbrains.exposed.sql.transactions.transaction
 import org.junit.Assume.assumeTrue
 import org.testcontainers.DockerClientFactory
 import org.testcontainers.containers.PostgreSQLContainer
+import zed.rainxch.githubstore.windows.PackageVerdict
+import zed.rainxch.githubstore.windows.PostgresWindowsPackageStore
+import zed.rainxch.githubstore.windows.WindowsPackageFile
 import java.time.LocalDate
 import java.time.ZoneOffset
 import kotlin.test.AfterTest
@@ -195,6 +198,78 @@ class FeedRepositoryIntegrationTest {
             assertEquals(12L, stats.distinctSurfaced14d, "all 12 inserted repos surfaced in the window")
             assertEquals(10.0 / 12.0, stats.eliteShareTop10, 1e-9, "top-10 of 12 flat shows = 10/12")
             assertTrue(stats.eliteShareTop10 < 1.0, "concentration must drop below 1.0 with >10 surfaced repos")
+        }
+    }
+
+    // ── Windows apps in a ZIP or MSIX (V24) ───────────────────────────────
+
+    // 201 window app, 202 command-line tool, 203 window app that also ships a .dmg.
+    private fun seedWindowsPackages() = transaction {
+        val conn = TransactionManager.current().connection.connection as java.sql.Connection
+        conn.createStatement().use { st ->
+            for ((id, kind, macos) in listOf(
+                Triple(201, "app", false), Triple(202, "cli", false), Triple(203, "app", true),
+            )) {
+                st.execute(
+                    "INSERT INTO repos (id, full_name, owner, name, description, html_url, stars, forks, " +
+                        "download_count, latest_release_date, topics, has_installers_macos, windows_package) " +
+                        "VALUES ($id, 'p/$id', 'p', 'p$id', 'zipped tool', 'https://github.com/p/$id', 100, 1, " +
+                        "500, NOW() - INTERVAL '3 days', ARRAY['x'], $macos, " +
+                        "'{\"kind\": \"$kind\", \"tag\": \"v1\", \"publishedAt\": null}')"
+                )
+                st.execute(
+                    "INSERT INTO repo_categories (repo_id, category, platform, rank) " +
+                        "VALUES ($id, 'trending', 'windows', $id)"
+                )
+            }
+        }
+    }
+
+    @Test
+    fun `the feed takes window apps in a package and leaves command-line tools out`() {
+        seedWindowsPackages()
+        val today = LocalDate.now(ZoneOffset.UTC).toEpochDay().toInt()
+        fun pool(platform: String?) = runBlocking {
+            FeedRepository().eligiblePool(platform, today).map { it.repo.id }.filter { it > 200 }.toSet()
+        }
+        assertEquals(setOf(201L, 203L), pool("windows"))
+        assertEquals(setOf(201L, 203L), pool(null))
+        assertEquals(setOf(203L), pool("macos"))
+        runBlocking { FeedRepository().coverageStats("windows", today) }
+    }
+
+    @Test
+    fun `search and categories return packages only to callers that ask`() {
+        seedWindowsPackages()
+        fun found(windowsPackages: Boolean) = runBlocking {
+            SearchRepository().search("zipped", platform = "windows", windowsPackages = windowsPackages)
+        }
+        assertEquals(emptySet(), found(windowsPackages = false).map { it.id }.toSet())
+        assertEquals(setOf(201L, 202L, 203L), found(windowsPackages = true).map { it.id }.toSet())
+        assertEquals("v1", found(windowsPackages = true).first().windowsPackage?.tag)
+
+        fun category(windowsPackages: Boolean) = runBlocking {
+            RepoRepository().findByCategory("trending", "windows", windowsPackages = windowsPackages).map { it.id }.toSet()
+        }
+        assertEquals(emptySet(), category(windowsPackages = false))
+        assertEquals(setOf(201L, 202L, 203L), category(windowsPackages = true))
+    }
+
+    @Test
+    fun `the check store remembers answers and gives up on a file after three failures`() {
+        val store = PostgresWindowsPackageStore()
+        val files = (1L..3L).map { WindowsPackageFile(it, "app$it.zip", "https://github.com/x/$it", 1000) }
+        runBlocking {
+            store.save(files[0], PackageVerdict.APP)
+            store.recordFailure(files[1])
+            repeat(3) { store.recordFailure(files[2]) }
+
+            assertEquals(mapOf(1L to PackageVerdict.APP), store.verdicts(listOf(1, 2, 3)))
+            assertEquals(listOf(files[1]), store.queued(limit = 10))
+
+            store.save(files[1], PackageVerdict.NONE)
+            assertEquals(emptyList(), store.queued(limit = 10))
+            assertEquals(PackageVerdict.NONE, store.verdicts(listOf(2))[2L])
         }
     }
 

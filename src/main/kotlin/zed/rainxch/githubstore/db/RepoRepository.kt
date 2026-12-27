@@ -19,7 +19,12 @@ class RepoRepository {
             ?.toRepoResponse()
     }
 
-    suspend fun findByCategory(category: String, platform: String, limit: Int = 50): List<RepoResponse> = newSuspendedTransaction(Dispatchers.IO) {
+    suspend fun findByCategory(
+        category: String,
+        platform: String,
+        limit: Int = 50,
+        windowsPackages: Boolean = false,
+    ): List<RepoResponse> = newSuspendedTransaction(Dispatchers.IO) {
         // Primary sort is category-specific: trending velocity for the
         // trending list, absolute popularity for the popular list, release
         // recency for new-releases. Without category-specific primary, both
@@ -42,7 +47,8 @@ class RepoRepository {
         Repos.innerJoin(RepoCategories, { id }, { repoId })
             .selectAll()
             .where {
-                (RepoCategories.category eq category) and (RepoCategories.platform eq platform)
+                (RepoCategories.category eq category) and (RepoCategories.platform eq platform) and
+                    servedOn(platform, windowsPackages)
             }
             .orderBy(
                 primary to SortOrder.DESC_NULLS_LAST,
@@ -53,11 +59,17 @@ class RepoRepository {
             .map { it.toRepoResponse(category = category) }
     }
 
-    suspend fun findByTopicBucket(bucket: String, platform: String, limit: Int = 50): List<RepoResponse> = newSuspendedTransaction(Dispatchers.IO) {
+    suspend fun findByTopicBucket(
+        bucket: String,
+        platform: String,
+        limit: Int = 50,
+        windowsPackages: Boolean = false,
+    ): List<RepoResponse> = newSuspendedTransaction(Dispatchers.IO) {
         Repos.innerJoin(RepoTopicBuckets, { id }, { repoId })
             .selectAll()
             .where {
-                (RepoTopicBuckets.bucket eq bucket) and (RepoTopicBuckets.platform eq platform)
+                (RepoTopicBuckets.bucket eq bucket) and (RepoTopicBuckets.platform eq platform) and
+                    servedOn(platform, windowsPackages)
             }
             .orderBy(
                 Repos.searchScore to SortOrder.DESC_NULLS_LAST,
@@ -66,6 +78,10 @@ class RepoRepository {
             .limit(limit)
             .map { it.toRepoResponse() }
     }
+
+    // The fetcher's Windows lists also hold repos that ship only a ZIP or MSIX.
+    private fun servedOn(platform: String, windowsPackages: Boolean): Op<Boolean> =
+        if (platform == "windows" && !windowsPackages) Op.build { Repos.hasInstallersWindows eq true } else Op.TRUE
 
     private fun ResultRow.toRepoResponse(category: String? = null): RepoResponse {
         val releaseDateStr = this[Repos.latestReleaseDate]?.toString()
@@ -113,6 +129,7 @@ class RepoRepository {
             hasInstallersMacos = this[Repos.hasInstallersMacos],
             hasInstallersLinux = this[Repos.hasInstallersLinux],
             platformReleases = PlatformReleasesColumn.decode(this[Repos.platformReleases]),
+            windowsPackage = WindowsPackageColumn.decode(this[Repos.windowsPackage]),
         )
     }
 

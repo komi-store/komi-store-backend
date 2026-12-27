@@ -4,14 +4,65 @@ import io.ktor.http.*
 import io.ktor.server.request.*
 import io.ktor.server.response.*
 import io.ktor.server.routing.*
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.Json
+import zed.rainxch.githubstore.ingest.GitHubRelease
 import zed.rainxch.githubstore.ingest.GitHubResourceClient
 import zed.rainxch.githubstore.match.ForgejoResourceClient
+import zed.rainxch.githubstore.model.WindowsPackage
 import zed.rainxch.githubstore.util.GitHubIdentifiers
+import zed.rainxch.githubstore.windows.WindowsPackages
+
+// What clients ask for when they only need to know what a repo ships, so the
+// two routes below share a cache entry.
+private const val RELEASES_PER_CHECK = 5
+
+@Serializable
+data class WindowsPackageResponse(
+    // False while the server is still opening the files; ask again later.
+    val checked: Boolean,
+    val windowsPackage: WindowsPackage? = null,
+)
 
 fun Route.releasesRoutes(
     resourceClient: GitHubResourceClient,
     forgejoResourceClient: ForgejoResourceClient,
+    windowsPackages: WindowsPackages,
 ) {
+    val lenientJson = Json { ignoreUnknownKeys = true }
+
+    // For a GitHub repo that is not in the catalog: does one of its newest
+    // releases hold a Windows program in a ZIP or MSIX?
+    get("/releases/{owner}/{name}/windows-package") {
+        val owner = GitHubIdentifiers.validOwner(call.parameters["owner"])
+            ?: return@get call.respond(HttpStatusCode.BadRequest, mapOf("error" to "invalid_owner"))
+        val name = GitHubIdentifiers.validName(call.parameters["name"])
+            ?: return@get call.respond(HttpStatusCode.BadRequest, mapOf("error" to "invalid_name"))
+
+        val result = resourceClient.fetchCached(
+            cacheKey = "releases:$owner/$name?page=1&per_page=$RELEASES_PER_CHECK",
+            upstreamUrl = "https://api.github.com/repos/$owner/$name/releases?per_page=$RELEASES_PER_CHECK&page=1",
+            userToken = call.request.headers["X-GitHub-Token"]?.takeIf { it.isNotBlank() },
+            ttlSeconds = 3600L,
+        )
+        val body = when (result) {
+            is GitHubResourceClient.Result.Hit -> result.body
+            is GitHubResourceClient.Result.StaleFallback -> result.body
+            is GitHubResourceClient.Result.NegativeHit -> return@get call.respond(
+                HttpStatusCode.fromValue(result.status), mapOf("error" to "upstream_${result.status}"),
+            )
+            is GitHubResourceClient.Result.UpstreamError ->
+                return@get call.respond(HttpStatusCode.BadGateway, mapOf("error" to "github_unreachable"))
+        }
+
+        val lookup = windowsPackages.find(lenientJson.decodeFromString<List<GitHubRelease>>(body), check = true)
+        call.response.header(
+            HttpHeaders.CacheControl,
+            if (lookup.isComplete) "public, max-age=30, s-maxage=60" else "no-store",
+        )
+        call.respond(WindowsPackageResponse(checked = lookup.isComplete, windowsPackage = lookup.found))
+    }
+
     get("/releases/{owner}/{name}") {
         val owner = GitHubIdentifiers.validOwner(call.parameters["owner"])
             ?: return@get call.respond(HttpStatusCode.BadRequest, mapOf("error" to "invalid_owner"))

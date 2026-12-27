@@ -64,7 +64,7 @@ class ExternalMatchServiceMultiSourceTest {
     ) : ExternalMatchService(
         signingFingerprintRepository = SigningFingerprintRepository(),
         cache = NoopCache(),
-        searchClient = GitHubSearchClient(MeilisearchClient()),
+        searchClient = GitHubSearchClient(MeilisearchClient(), zed.rainxch.githubstore.windows.WindowsPackages()),
         forgejoSearchClient = forgejo,
     )
 

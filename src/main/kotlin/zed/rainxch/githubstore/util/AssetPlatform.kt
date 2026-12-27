@@ -41,6 +41,25 @@ object AssetPlatform {
             lower.endsWith(".pkg.tar.zst")
     }
 
+    private val windowsMarker =
+        Regex("(^|[^a-z0-9])(windows|win|win32|win64|win-?x64|win-?x86|win-?arm64|windows64|windows32)([^a-z0-9]|$)")
+    private val otherSystemMarker =
+        Regex("(linux|darwin|macos|osx|mac[^a-z]|android|freebsd|openbsd|netbsd|ios[^a-z]|appimage)")
+    private val supportFileMarker =
+        Regex("(^|[^a-z0-9])(src|sources?|symbols?|pdb|debug|checksums?)([^a-z0-9]|$)")
+
+    // Files that may hold a Windows app although isWindowsInstaller is false,
+    // in the order worth opening (lowest first), or null for the rest. The name
+    // only picks what to open: ingest/WindowsPackageInspector decides from the
+    // content. MUST match the fetcher's `windows_package_rank`.
+    fun windowsPackageRank(assetName: String): Int? {
+        val lower = assetName.lowercase()
+        if (lower.endsWith(".msix") || lower.endsWith(".msixbundle")) return 0
+        if (!lower.endsWith(".zip") || supportFileMarker.containsMatchIn(lower)) return null
+        if (windowsMarker.containsMatchIn(lower)) return 1
+        return if (otherSystemMarker.containsMatchIn(lower)) null else 2
+    }
+
     fun installFlags(assetNames: List<String>): Map<String, Boolean> = mapOf(
         "android" to assetNames.any { isAndroidApk(it) },
         "windows" to assetNames.any { isWindowsInstaller(it) },

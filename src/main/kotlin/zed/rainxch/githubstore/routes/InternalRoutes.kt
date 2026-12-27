@@ -15,6 +15,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.serialization.Serializable
 import org.jetbrains.exposed.sql.SqlExpressionBuilder.eq
+import org.jetbrains.exposed.sql.SqlExpressionBuilder.isNotNull
 import org.jetbrains.exposed.sql.SqlExpressionBuilder.isNull
 import java.time.OffsetDateTime
 import org.jetbrains.exposed.sql.or
@@ -279,7 +280,8 @@ fun Route.internalRoutes(
                             (Repos.hasInstallersAndroid eq true) or
                                 (Repos.hasInstallersWindows eq true) or
                                 (Repos.hasInstallersMacos eq true) or
-                                (Repos.hasInstallersLinux eq true)
+                                (Repos.hasInstallersLinux eq true) or
+                                Repos.windowsPackage.isNotNull()
                         }
                         .orderBy(Repos.id)
                         .limit(limit)
@@ -521,6 +523,7 @@ private fun clearInstallerFlags(fullName: String) {
             it[hasInstallersWindows] = false
             it[hasInstallersMacos] = false
             it[hasInstallersLinux] = false
+            it[windowsPackage] = null
             it[indexedAt] = OffsetDateTime.now()
         }
     }

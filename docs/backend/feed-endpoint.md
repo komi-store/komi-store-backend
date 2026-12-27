@@ -11,11 +11,15 @@ GET /v1/feed?platform={android|windows|macos|linux}&page={1..25}&limit={1..50}
 ```
 
 - No auth. No `X-GitHub-Token` — clients MUST NOT attach it. The response is
-  identical for every caller on the same `(platform, page, day)`, which is
+  identical for every caller on the same `(platform, page, windows_packages,
+  day)`, which is
   what makes the shared edge cache correct and keeps the surface anonymous.
 - `platform` optional. Absent = all-platform mix. Client rule (locked with
   the client team): exactly-one platform selected → send it; `All` or
   multi-select → omit and filter cards locally by `availablePlatforms`.
+- `windows_packages=true` optional, sent by Desktop only. Adds repos whose
+  Windows app comes as a checked ZIP or MSIX. The cached snapshot holds them
+  for everyone; `FeedService.page` drops them for other callers before paging.
 - `page` defaults 1, clamps to 1..25. `limit` defaults 20, clamps 1..50.
 
 Response:

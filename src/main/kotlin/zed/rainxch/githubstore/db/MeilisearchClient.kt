@@ -39,9 +39,12 @@ class MeilisearchClient(
         sort: String = "relevance",
         limit: Int = 20,
         offset: Int = 0,
+        windowsPackages: Boolean = false,
     ): MeiliSearchResult {
         val filter = buildList {
-            if (platform != null && hasInstallers) {
+            if (platform == "windows" && hasInstallers && windowsPackages) {
+                add("has_installers_windows = true OR windows_package.kind EXISTS")
+            } else if (platform != null && hasInstallers) {
                 add("has_installers_$platform = true")
             }
         }
@@ -68,6 +71,10 @@ class MeilisearchClient(
             ))
         }
 
+        // An error body decodes as "no hits". The windows_package filter is
+        // refused until meili_sync.py has registered the attribute; throwing
+        // sends the caller to its Postgres fallback instead.
+        check(response.status.isSuccess()) { "Meilisearch answered ${response.status}" }
         return response.body<MeiliSearchResult>()
     }
 
@@ -164,6 +171,8 @@ data class MeiliRepoHit(
     val has_installers_linux: Boolean = false,
     // Same shape as RepoResponse.platformReleases; null on docs synced before V22.
     val platform_releases: Map<String, zed.rainxch.githubstore.model.PlatformRelease>? = null,
+    // Null when the repo has a Windows installer, or no checked ZIP / MSIX app.
+    val windows_package: zed.rainxch.githubstore.model.WindowsPackage? = null,
     val trending_score: Double? = null,
     val popularity_score: Double? = null,
     // R5/R13: last commit timestamp; piped from GitHub pushed_at.

@@ -31,14 +31,17 @@ internal object PlatformAvailability {
                 if (ships) newestByPlatform.putIfAbsent(platform, release)
             }
         }
-        val latestDate = stable.firstOrNull()?.publishedAt?.let(::parseDate)
         return PLATFORMS.mapNotNull { platform ->
             val release = newestByPlatform[platform] ?: return@mapNotNull null
-            val date = release.publishedAt?.let(::parseDate)
-            val stale = latestDate != null && date != null &&
-                ChronoUnit.DAYS.between(date, latestDate) > STALE_PLATFORM_DAYS
-            if (stale) null else platform to PlatformRelease(release.tagName, release.publishedAt)
+            if (isStale(release, newest = stable.first())) return@mapNotNull null
+            platform to PlatformRelease(release.tagName, release.publishedAt)
         }.toMap()
+    }
+
+    fun isStale(release: GitHubRelease, newest: GitHubRelease): Boolean {
+        val latestDate = newest.publishedAt?.let(::parseDate) ?: return false
+        val date = release.publishedAt?.let(::parseDate) ?: return false
+        return ChronoUnit.DAYS.between(date, latestDate) > STALE_PLATFORM_DAYS
     }
 
     fun flags(releases: List<GitHubRelease>): Map<String, Boolean> = flagsOf(newestReleases(releases))

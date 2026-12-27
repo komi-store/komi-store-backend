@@ -13,6 +13,7 @@ import zed.rainxch.githubstore.model.ExploreResponse
 import zed.rainxch.githubstore.model.RepoOwner
 import zed.rainxch.githubstore.model.RepoResponse
 import zed.rainxch.githubstore.model.SearchResponse
+import zed.rainxch.githubstore.model.forCaller
 import zed.rainxch.githubstore.reviews.RepoRatings
 import zed.rainxch.githubstore.topics.TopicCodeMapper
 
@@ -87,6 +88,7 @@ fun Route.searchRoutes(
         val offset = (call.request.queryParameters["offset"]?.toIntOrNull() ?: 0).coerceAtLeast(0)
 
         val userToken = call.request.headers["X-GitHub-Token"]?.takeIf { it.isNotBlank() }
+        val windowsPackages = call.asksForWindowsPackages()
 
         // `source` selects which catalogs to search. "github" (default) runs
         // the existing Meilisearch + GitHub passthrough path unchanged.
@@ -177,7 +179,8 @@ fun Route.searchRoutes(
                 order = order,
                 limit = limit,
                 offset = offset,
-            )
+                windowsPackages = windowsPackages,
+            ).forCaller(platform, windowsPackages)
             val elapsed = (System.currentTimeMillis() - startTime).toInt()
             metrics.recordPostgresFallback(items.size, elapsed)
             call.response.header(HttpHeaders.CacheControl, "public, max-age=15, s-maxage=30")
@@ -197,9 +200,10 @@ fun Route.searchRoutes(
                 sort = sort,
                 limit = limit,
                 offset = offset,
+                windowsPackages = windowsPackages,
             )
 
-            var items = result.hits.map { it.toRepoResponse() }
+            var items = result.hits.map { it.toRepoResponse() }.forCaller(platform, windowsPackages)
             var totalHits = result.estimatedTotalHits
             var source = "meilisearch"
             var passthroughAttempted = false
@@ -209,7 +213,9 @@ fun Route.searchRoutes(
             // listing -- no GitHub call is appropriate.
             if (query.isNotBlank() && items.size < ON_DEMAND_THRESHOLD && offset == 0) {
                 passthroughAttempted = true
-                val githubResults = githubSearch.searchAndIngest(query, platform, limit = 10, userToken = userToken)
+                val githubResults = githubSearch.searchAndIngest(
+                    query, platform, limit = 10, userToken = userToken, windowsPackages = windowsPackages,
+                )
                 if (githubResults.isNotEmpty()) {
                     // Merge and re-sort by stars descending. Without this, a
                     // freshly-ingested megaproject lands below a 50-star indexed
@@ -257,7 +263,8 @@ fun Route.searchRoutes(
                 order = order,
                 limit = limit,
                 offset = offset,
-            )
+                windowsPackages = windowsPackages,
+            ).forCaller(platform, windowsPackages)
             val elapsed = (System.currentTimeMillis() - startTime).toInt()
 
             metrics.recordPostgresFallback(items.size, elapsed)
@@ -290,7 +297,9 @@ fun Route.searchRoutes(
         val userToken = call.request.headers["X-GitHub-Token"]?.takeIf { it.isNotBlank() }
 
         val startTime = System.currentTimeMillis()
-        val result = githubSearch.explore(query, platform, page, userToken = userToken)
+        val result = githubSearch.explore(
+            query, platform, page, userToken = userToken, windowsPackages = call.asksForWindowsPackages(),
+        )
         val elapsed = (System.currentTimeMillis() - startTime).toInt()
         metrics.recordExplore(result.items.size, elapsed)
 
@@ -335,6 +344,7 @@ private fun zed.rainxch.githubstore.db.MeiliRepoHit.toRepoResponse() = RepoRespo
     hasInstallersMacos = has_installers_macos,
     hasInstallersLinux = has_installers_linux,
     platformReleases = platform_releases,
+    windowsPackage = windows_package,
     trendingScore = trending_score,
     popularityScore = popularity_score,
 )

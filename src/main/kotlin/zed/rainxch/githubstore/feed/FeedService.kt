@@ -6,6 +6,7 @@ import org.slf4j.LoggerFactory
 import zed.rainxch.githubstore.db.EligibleRepo
 import zed.rainxch.githubstore.db.FeedRepository
 import zed.rainxch.githubstore.model.RepoResponse
+import zed.rainxch.githubstore.model.forCaller
 import zed.rainxch.githubstore.ranking.FeedRankScorer
 import zed.rainxch.githubstore.topics.TopicCodeMapper
 import zed.rainxch.githubstore.util.FeatureFlags
@@ -40,18 +41,21 @@ class FeedService(private val feedRepository: FeedRepository) {
     // losers find the cache populated when their turn comes.
     private val buildLock = Mutex()
 
-    suspend fun page(platform: String?, page: Int, limit: Int): FeedPage {
+    suspend fun page(platform: String?, page: Int, limit: Int, windowsPackages: Boolean = false): FeedPage {
         val today = LocalDate.now(ZoneOffset.UTC)
         val feed = feedFor(platform, today)
+        // One assembled feed for both kinds of caller, narrowed before paging
+        // so every page is full.
+        val items = feed.items.forCaller(platform, windowsPackages)
 
         val fromIndex = (page - 1) * limit
-        val slice = if (fromIndex >= feed.items.size) emptyList() else {
-            feed.items.subList(fromIndex, minOf(fromIndex + limit, feed.items.size))
+        val slice = if (fromIndex >= items.size) emptyList() else {
+            items.subList(fromIndex, minOf(fromIndex + limit, items.size))
         }
         return FeedPage(
             items = slice,
             page = page,
-            hasMore = fromIndex + limit < feed.items.size,
+            hasMore = fromIndex + limit < items.size,
             generatedAt = feed.generatedAt,
             rotation = feed.rotation,
         )
