@@ -45,6 +45,8 @@ import zed.rainxch.githubstore.reviews.ReviewIdentity
 import zed.rainxch.githubstore.reviews.ReviewModerationStore
 import zed.rainxch.githubstore.reviews.ReviewStore
 import zed.rainxch.githubstore.reviews.ReviewsConfig
+import zed.rainxch.githubstore.windows.WindowsPackageWorker
+import zed.rainxch.githubstore.windows.WindowsPackages
 
 val appModule = module {
     single { EventRepository() }
@@ -56,7 +58,9 @@ val appModule = module {
     single { SearchMissRepository() }
     single { ResourceCacheRepository() }
     single { MeilisearchClient() }
-    single { GitHubSearchClient(get()) }
+    single { WindowsPackages() }
+    single { WindowsPackageWorker(get(), get()) }
+    single { GitHubSearchClient(get(), get()) }
     single { GitHubDeviceClient() }
     single {
         val searchClient: GitHubSearchClient = get()

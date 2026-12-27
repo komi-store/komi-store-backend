@@ -28,22 +28,31 @@ import org.jetbrains.exposed.sql.upsert
 import org.slf4j.LoggerFactory
 import zed.rainxch.githubstore.db.PlatformReleasesColumn
 import zed.rainxch.githubstore.db.Repos
+import zed.rainxch.githubstore.db.WindowsPackageColumn
 import zed.rainxch.githubstore.model.PlatformRelease
 import zed.rainxch.githubstore.model.RepoOwner
 import zed.rainxch.githubstore.model.RepoResponse
+import zed.rainxch.githubstore.model.WindowsPackage
+import zed.rainxch.githubstore.model.forCaller
 import zed.rainxch.githubstore.ranking.SearchScore
 import zed.rainxch.githubstore.topics.TopicCodeMapper
 import zed.rainxch.githubstore.util.FeatureFlags
 import zed.rainxch.githubstore.util.formatRecency
 import zed.rainxch.githubstore.util.queryHash
+import zed.rainxch.githubstore.windows.WindowsPackageLookup
+import zed.rainxch.githubstore.windows.WindowsPackages
 import java.time.Instant
 import java.time.OffsetDateTime
 import java.time.ZoneOffset
 import java.time.temporal.ChronoUnit
 import java.util.concurrent.atomic.AtomicInteger
+import kotlin.time.Duration.Companion.seconds
+import kotlin.time.TimeMark
+import kotlin.time.TimeSource
 
 class GitHubSearchClient(
     private val meilisearchClient: zed.rainxch.githubstore.db.MeilisearchClient,
+    private val windowsPackageFinder: WindowsPackages,
 ) {
     private val log = LoggerFactory.getLogger(GitHubSearchClient::class.java)
 
@@ -226,7 +235,10 @@ class GitHubSearchClient(
         platform: String?,
         limit: Int = 10,
         userToken: String? = null,
-    ): List<RepoResponse> = when (val outcome = searchAndIngestOutcome(query, platform, limit, userToken)) {
+        windowsPackages: Boolean = false,
+    ): List<RepoResponse> = when (
+        val outcome = searchAndIngestOutcome(query, platform, limit, userToken, windowsPackages)
+    ) {
         is SearchOutcome.Hits -> outcome.results
         SearchOutcome.NoMatches -> emptyList()
         is SearchOutcome.UpstreamFailed -> emptyList()
@@ -237,6 +249,7 @@ class GitHubSearchClient(
         platform: String?,
         limit: Int = 10,
         userToken: String? = null,
+        windowsPackages: Boolean = false,
     ): SearchOutcome {
         if (queryIsBlocked(query)) return SearchOutcome.NoMatches
         if (FeatureFlags.disableLiveGitHubPassthrough) {
@@ -244,27 +257,33 @@ class GitHubSearchClient(
             return SearchOutcome.NoMatches
         }
 
+        val fileDeadline = TimeSource.Monotonic.markNow() + SEARCH_FILE_DEADLINE
         return try {
             coldQueryGate.withPermit {
-                var withInstallers = runPass(query, platform, limit, userToken, nameMatch = false)
+                var withInstallers =
+                    runPass(query, platform, limit, userToken, windowsPackages, fileDeadline, nameMatch = false)
                 // When the stars-sorted pass yields nothing installable, try an
                 // in:name pass. Lets genuinely niche literal-name matches (e.g. a
                 // 12-star app whose repo IS the query) surface past the library
                 // projects that dominate general best-match rankings.
                 if (withInstallers.isEmpty()) {
-                    withInstallers = runPass(query, platform, limit, userToken, nameMatch = true)
+                    withInstallers =
+                        runPass(query, platform, limit, userToken, windowsPackages, fileDeadline, nameMatch = true)
                 }
                 if (withInstallers.isEmpty()) return@withPermit SearchOutcome.NoMatches
 
                 persistenceScope.launch {
                     persistenceGate.withPermit {
-                        val scoredByRepoId = ingestToPostgres(withInstallers)
-                        syncToMeilisearch(withInstallers, scoredByRepoId)
+                        val storedByRepoId = ingestToPostgres(withInstallers)
+                        syncToMeilisearch(withInstallers, storedByRepoId)
                         log.info("On-demand ingest: {} repos for query={}", withInstallers.size, queryHash(query))
                     }
                 }
 
-                SearchOutcome.Hits(withInstallers.map { it.toRepoResponse() })
+                SearchOutcome.Hits(
+                    withInstallers.map { it.toRepoResponse() }
+                        .forCaller(platform, windowsPackages, commandLineTools = true),
+                )
             }
         } catch (e: Exception) {
             log.warn("GitHub search passthrough failed for query={}: {}", queryHash(query), e.message)
@@ -282,6 +301,7 @@ class GitHubSearchClient(
         platform: String?,
         page: Int,
         userToken: String? = null,
+        windowsPackages: Boolean = false,
     ): ExploreResult {
         try {
             if (queryIsBlocked(query)) return ExploreResult(emptyList(), hasMore = false)
@@ -301,26 +321,15 @@ class GitHubSearchClient(
 
                 val withInstallers = coroutineScope {
                     filtered.map { repo ->
-                        async {
-                            val releases = fetchAllReleases(repo.fullName, userToken)
-                            val latest = releases.firstOrNull { !it.draft && !it.prerelease }
-                                ?: return@async null
-                            val platformReleases = PlatformAvailability.newestReleases(releases)
-                            if (platformReleases.isEmpty()) return@async null
-                            if (platform != null && platform !in platformReleases) return@async null
-                            val downloadCount = releases.sumOf { r -> r.assets.sumOf { it.downloadCount } }
-                            RepoWithRelease(
-                                repo, latest, PlatformAvailability.flagsOf(platformReleases), downloadCount, platformReleases,
-                            )
-                        }
+                        async { installableOrNull(repo, platform, userToken, windowsPackages) }
                     }.awaitAll()
                 }.filterNotNull()
 
                 if (withInstallers.isNotEmpty()) {
                     persistenceScope.launch {
                         persistenceGate.withPermit {
-                            val scoredByRepoId = ingestToPostgres(withInstallers)
-                            syncToMeilisearch(withInstallers, scoredByRepoId)
+                            val storedByRepoId = ingestToPostgres(withInstallers)
+                            syncToMeilisearch(withInstallers, storedByRepoId)
                             log.info("Explore ingest: {} repos for query={} page={}", withInstallers.size, queryHash(query), page)
                         }
                     }
@@ -333,7 +342,11 @@ class GitHubSearchClient(
                 // the client from looping forever on queries like "insta" where
                 // everything matches text but nothing ships with installers.
                 val hasMore = repos.size >= 10 && withInstallers.isNotEmpty()
-                ExploreResult(withInstallers.map { it.toRepoResponse() }, hasMore = hasMore)
+                ExploreResult(
+                    withInstallers.map { it.toRepoResponse() }
+                        .forCaller(platform, windowsPackages, commandLineTools = true),
+                    hasMore = hasMore,
+                )
             }
         } catch (e: Exception) {
             log.warn("Explore failed for query={} page {}: {}", queryHash(query), page, e.message)
@@ -346,6 +359,8 @@ class GitHubSearchClient(
         platform: String?,
         limit: Int,
         userToken: String?,
+        windowsPackages: Boolean,
+        fileDeadline: TimeMark,
         nameMatch: Boolean,
     ): List<RepoWithRelease> {
         if (FeatureFlags.disableLiveGitHubPassthrough) return emptyList()
@@ -365,20 +380,55 @@ class GitHubSearchClient(
         val candidates = repos.filterNot { repoIsBlocked(it) }
         return coroutineScope {
             candidates.map { repo ->
-                async {
-                    val releases = fetchAllReleases(repo.fullName, userToken)
-                    val latest = releases.firstOrNull { !it.draft && !it.prerelease }
-                        ?: return@async null
-                    val platformReleases = PlatformAvailability.newestReleases(releases)
-                    if (platformReleases.isEmpty()) return@async null
-                    if (platform != null && platform !in platformReleases) return@async null
-                    val downloadCount = releases.sumOf { r -> r.assets.sumOf { it.downloadCount } }
-                    RepoWithRelease(
-                        repo, latest, PlatformAvailability.flagsOf(platformReleases), downloadCount, platformReleases,
-                    )
-                }
+                async { installableOrNull(repo, platform, userToken, windowsPackages, fileDeadline) }
             }.awaitAll()
         }.filterNotNull().take(limit)
+    }
+
+    // Null when the repo ships nothing this caller could install on `platform`
+    // (on any platform when it is null).
+    private suspend fun installableOrNull(
+        repo: GitHubRepo,
+        platform: String?,
+        userToken: String?,
+        windowsPackages: Boolean,
+        fileDeadline: TimeMark? = null,
+    ): RepoWithRelease? {
+        val releases = fetchAllReleases(repo.fullName, userToken)
+        val found = withReleaseInfo(repo, releases) {
+            when {
+                !windowsPackages -> WindowsPackageLookup(found = null, isComplete = false)
+                platform != null && platform != "windows" -> windowsPackageFinder.find(releases, check = false)
+                fileDeadline == null -> windowsPackageFinder.find(releases, check = true)
+                else -> windowsPackageFinder.find(releases, check = true, wait = -fileDeadline.elapsedNow())
+            }
+        } ?: return null
+        val platforms = buildSet {
+            addAll(found.platformReleases.keys)
+            if (found.windowsPackage.found != null) add("windows")
+        }
+        return found.takeIf { if (platform == null) platforms.isNotEmpty() else platform in platforms }
+    }
+
+    // Null when the repo has no stable release. `lookUpPackage` runs only when
+    // Windows has no .exe or .msi.
+    private suspend fun withReleaseInfo(
+        repo: GitHubRepo,
+        releases: List<GitHubRelease>,
+        lookUpPackage: suspend () -> WindowsPackageLookup,
+    ): RepoWithRelease? {
+        val latest = releases.firstOrNull { !it.draft && !it.prerelease } ?: return null
+        val platformReleases = PlatformAvailability.newestReleases(releases)
+        return RepoWithRelease(
+            repo = repo,
+            release = latest,
+            platformFlags = PlatformAvailability.flagsOf(platformReleases),
+            downloadCount = releases.sumOf { r -> r.assets.sumOf { it.downloadCount } },
+            platformReleases = platformReleases,
+            windowsPackage =
+                if ("windows" in platformReleases) WindowsPackageLookup(found = null, isComplete = true)
+                else lookUpPackage(),
+        )
     }
 
     private suspend fun searchGitHub(
@@ -456,22 +506,18 @@ class GitHubSearchClient(
         if (repo.archived || repo.disabled) return RefreshResult.Archived
 
         val releases = fetchAllReleases(fullName, userToken)
-        val latest = releases.firstOrNull { !it.draft && !it.prerelease }
+        val refreshed = withReleaseInfo(repo, releases) { windowsPackageFinder.find(releases, check = true) }
             ?: return RefreshResult.NoUsableRelease(repo)
-        val platformReleases = PlatformAvailability.newestReleases(releases)
-        val downloadCount = releases.sumOf { r -> r.assets.sumOf { it.downloadCount } }
-        return RefreshResult.Ok(
-            RepoWithRelease(repo, latest, PlatformAvailability.flagsOf(platformReleases), downloadCount, platformReleases),
-        )
+        return RefreshResult.Ok(refreshed)
     }
 
     // Writes a single RepoWithRelease to Postgres + schedules Meili sync.
     // Exposed for RepoRefreshWorker so it doesn't duplicate upsert plumbing.
     internal fun persist(refreshed: RepoWithRelease) {
-        val scored = ingestToPostgres(listOf(refreshed))
+        val stored = ingestToPostgres(listOf(refreshed))
         persistenceScope.launch {
             persistenceGate.withPermit {
-                syncToMeilisearch(listOf(refreshed), scored)
+                syncToMeilisearch(listOf(refreshed), stored)
             }
         }
     }
@@ -534,11 +580,14 @@ class GitHubSearchClient(
         object TransientFailure : RefreshResult()
     }
 
-    // Returns a map of repo_id → search_score for the repos just upserted,
-    // so syncToMeilisearch can include the score on its POST payload
-    // (without it, Meili's full-doc replace wipes the worker's score).
-    private fun ingestToPostgres(repos: List<RepoWithRelease>): Map<Long, Double> {
-        val scoredByRepoId = mutableMapOf<Long, Double>()
+    // Columns whose stored value can outlive an upsert.
+    private class StoredValues(val searchScore: Double, val windowsPackage: WindowsPackage?)
+
+    // Returns what each repo's row holds now, by repo id, so syncToMeilisearch
+    // can put the same values on its POST payload (without them, Meili's
+    // full-doc replace wipes the worker's score).
+    private fun ingestToPostgres(repos: List<RepoWithRelease>): Map<Long, StoredValues> {
+        val storedByRepoId = mutableMapOf<Long, StoredValues>()
         transaction {
             for (r in repos) {
                 val repo = r.repo
@@ -552,12 +601,14 @@ class GitHubSearchClient(
                 // worker's refined score — otherwise upsert would wipe it
                 // back to the cold-start value on every passthrough hit.
                 val daysSinceRelease = SearchScore.daysSinceRelease(releaseDate?.toInstant())
-                val existingScore: Float? = Repos
-                    .select(Repos.searchScore)
+                val existing = Repos
+                    .select(Repos.searchScore, Repos.windowsPackage)
                     .where { Repos.id eq repo.id }
                     .firstOrNull()
-                    ?.get(Repos.searchScore)
-                val scoreToWrite = existingScore ?: SearchScore.compute(
+                val packageToWrite =
+                    if (r.windowsPackage.isSettled) r.windowsPackage.found
+                    else WindowsPackageColumn.decode(existing?.get(Repos.windowsPackage))
+                val scoreToWrite = existing?.get(Repos.searchScore) ?: SearchScore.compute(
                     stars = repo.stargazersCount,
                     daysSinceRelease = daysSinceRelease,
                 ).toFloat()
@@ -584,6 +635,7 @@ class GitHubSearchClient(
                     it[hasInstallersMacos] = platforms["macos"] ?: false
                     it[hasInstallersLinux] = platforms["linux"] ?: false
                     it[platformReleases] = PlatformReleasesColumn.encode(r.platformReleases)
+                    it[windowsPackage] = WindowsPackageColumn.encode(packageToWrite)
                     it[downloadCount] = r.downloadCount
                     it[searchScore] = scoreToWrite
                     it[pushedAtGh] = repo.pushedAt?.let {
@@ -591,15 +643,15 @@ class GitHubSearchClient(
                     }
                     it[indexedAt] = OffsetDateTime.now()
                 }
-                scoredByRepoId[repo.id] = scoreToWrite.toDouble()
+                storedByRepoId[repo.id] = StoredValues(scoreToWrite.toDouble(), packageToWrite)
             }
         }
-        return scoredByRepoId
+        return storedByRepoId
     }
 
     private suspend fun syncToMeilisearch(
         repos: List<RepoWithRelease>,
-        scoredByRepoId: Map<Long, Double>,
+        storedByRepoId: Map<Long, StoredValues>,
     ) {
         try {
             val docs = repos.map { r ->
@@ -627,11 +679,12 @@ class GitHubSearchClient(
                     has_installers_macos = r.platformFlags["macos"] ?: false,
                     has_installers_linux = r.platformFlags["linux"] ?: false,
                     platform_releases = r.platformReleases.takeIf { it.isNotEmpty() },
+                    windows_package = storedByRepoId[r.repo.id]?.windowsPackage,
                     pushed_at = r.repo.pushedAt,
                     // Meili's POST /documents replaces the whole doc. Omitting this
                     // would wipe the SignalAggregationWorker's most recent score
                     // on every passthrough/refresh until the next hourly cycle.
-                    search_score = scoredByRepoId[r.repo.id],
+                    search_score = storedByRepoId[r.repo.id]?.searchScore,
                 )
             }
             meilisearchClient.addDocuments(docs)
@@ -640,12 +693,18 @@ class GitHubSearchClient(
         }
     }
 
+    private companion object {
+        // Counted from the start of a search. Clients give up after 5 seconds.
+        val SEARCH_FILE_DEADLINE = 3.seconds
+    }
+
     internal data class RepoWithRelease(
         val repo: GitHubRepo,
         val release: GitHubRelease,
         val platformFlags: Map<String, Boolean>,
         val downloadCount: Long = 0,
         val platformReleases: Map<String, PlatformRelease> = emptyMap(),
+        val windowsPackage: WindowsPackageLookup = WindowsPackageLookup(found = null, isComplete = true),
     ) {
         fun toRepoResponse(): RepoResponse {
             val releaseDateStr = release.publishedAt
@@ -687,6 +746,7 @@ class GitHubSearchClient(
                 hasInstallersMacos = platformFlags["macos"] ?: false,
                 hasInstallersLinux = platformFlags["linux"] ?: false,
                 platformReleases = platformReleases.takeIf { it.isNotEmpty() },
+                windowsPackage = windowsPackage.found,
             )
         }
     }
@@ -760,8 +820,10 @@ data class GitHubRelease(
 @Serializable
 data class GitHubAsset(
     val name: String,
+    val id: Long = 0,
     val size: Long = 0,
     @SerialName("download_count") val downloadCount: Long = 0,
+    @SerialName("browser_download_url") val downloadUrl: String = "",
 )
 
 // GitHub's license object on /repos/{o}/{n}. We persist `spdx_id` + `name`

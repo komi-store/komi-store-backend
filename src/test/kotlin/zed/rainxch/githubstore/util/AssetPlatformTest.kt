@@ -127,4 +127,28 @@ class AssetPlatformTest {
         assertEquals(false, flags["macos"])
         assertEquals(false, flags["linux"])
     }
+
+    // MUST match the fetcher's `windows_package_rank` cases in tests/smoke.py.
+    @Test
+    fun windows_package_rank_picks_the_files_worth_opening() {
+        val ranks = mapOf(
+            "App_1.0_x64.msix" to 0,
+            "App.msixbundle" to 0,
+            "ropy-windows-x86_64.zip" to 1,
+            "App-win64.ZIP" to 1,
+            "tool_1.2_win_arm64.zip" to 1,
+            "snapshot_2026-09-01_12-00.zip" to 2,
+            "Release.zip" to 2,
+            "app-linux-x64.zip" to null,
+            "app-darwin-arm64.zip" to null,
+            "App-macOS.zip" to null,
+            "app-android.zip" to null,
+            "source.zip" to null,
+            "app-windows-symbols.zip" to null,
+            "App-win64.7z" to null,
+            "setup.exe" to null,
+            "app.appx" to null,
+        )
+        for ((name, rank) in ranks) assertEquals(rank, AssetPlatform.windowsPackageRank(name), name)
+    }
 }

@@ -107,7 +107,7 @@ class FeedRepository {
                        r.language, r.topics,
                        r.latest_release_date, r.latest_release_tag, r.download_count,
                        r.has_installers_android, r.has_installers_windows,
-                       r.has_installers_macos, r.has_installers_linux, r.platform_releases,
+                       r.has_installers_macos, r.has_installers_linux, r.platform_releases, r.windows_package,
                        r.trending_score, r.popularity_score, r.daily_stars,
                        r.updated_at_gh, r.created_at_gh, r.pushed_at_gh,
                        s.star_velocity_ewma, s.dl_velocity_ewma,
@@ -302,7 +302,16 @@ class FeedRepository {
         append(" AND (r.stars > 0 OR r.download_count > 0)")
         append(" AND r.latest_release_date IS NOT NULL")
         append(" AND r.latest_release_date > NOW() - make_interval(days => ?)")
-        if (platformColumn != null) append(" AND r.$platformColumn = true")
+        // Window apps shipped as a ZIP or MSIX count as Windows here; FeedService
+        // ranks without them for callers that did not ask. Command-line tools stay out.
+        when (platformColumn) {
+            null -> append(
+                " AND (r.windows_package IS NULL OR $WINDOWS_APP_PACKAGE OR r.has_installers_android" +
+                    " OR r.has_installers_macos OR r.has_installers_linux)"
+            )
+            "has_installers_windows" -> append(" AND (r.has_installers_windows = true OR $WINDOWS_APP_PACKAGE)")
+            else -> append(" AND r.$platformColumn = true")
+        }
     }
 
     private suspend fun poolQuery(
@@ -327,7 +336,7 @@ class FeedRepository {
                        language, topics,
                        latest_release_date, latest_release_tag, download_count,
                        has_installers_android, has_installers_windows,
-                       has_installers_macos, has_installers_linux, platform_releases,
+                       has_installers_macos, has_installers_linux, platform_releases, windows_package,
                        trending_score, popularity_score, search_score, daily_stars,
                        updated_at_gh, created_at_gh, pushed_at_gh
                 FROM repos
@@ -338,7 +347,7 @@ class FeedRepository {
             // token produced `WHEREtrending_score` and a Postgres syntax error
             // in the first deployed build.
             append(" WHERE ").append(where)
-            if (platformColumn != null) append(" AND $platformColumn = true")
+            append(" AND ").append(platformColumn?.let { "$it = true" } ?: WindowsPackageColumn.IS_INSTALLABLE)
             append(" ORDER BY ").append(orderBy).append(" LIMIT ?")
         }
 
@@ -397,6 +406,7 @@ class FeedRepository {
             hasInstallersMacos = getBoolean("has_installers_macos"),
             hasInstallersLinux = getBoolean("has_installers_linux"),
             platformReleases = PlatformReleasesColumn.decode(getString("platform_releases")),
+            windowsPackage = WindowsPackageColumn.decode(getString("windows_package")),
             // Columns are REAL (FLOAT4) — JDBC materialises java.lang.Float,
             // so a safe-cast to Double silently nulls every value. Go through
             // Number to survive both Float and any future DOUBLE PRECISION
@@ -434,6 +444,8 @@ val FEED_ELIGIBLE_LIMIT: Int
     get() = System.getenv("FEED_ELIGIBLE_LIMIT")?.toIntOrNull()?.takeIf { it >= 1 } ?: 5_000
 
 private const val EXPOSURE_WRITE_CHUNK = 1_000
+
+private const val WINDOWS_APP_PACKAGE = "r.windows_package::json ->> 'kind' = 'app'"
 
 // Per-platform feed-v2 rotation health, surfaced on /internal/metrics.
 @Serializable

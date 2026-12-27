@@ -26,14 +26,17 @@ class SearchRepository {
         order: String = "desc",
         limit: Int = 20,
         offset: Int = 0,
+        windowsPackages: Boolean = false,
     ): List<RepoResponse> = newSuspendedTransaction(Dispatchers.IO) {
         val dir = if (order.equals("asc", ignoreCase = true)) "ASC" else "DESC"
-        val platformColumn = when (platform) {
-            "android" -> "has_installers_android"
-            "windows" -> "has_installers_windows"
-            "macos" -> "has_installers_macos"
-            "linux" -> "has_installers_linux"
-            else -> null
+        val platformFilter = when (platform) {
+            "android" -> "has_installers_android = true"
+            "windows" ->
+                if (windowsPackages) "(has_installers_windows = true OR windows_package IS NOT NULL)"
+                else "has_installers_windows = true"
+            "macos" -> "has_installers_macos = true"
+            "linux" -> "has_installers_linux = true"
+            else -> if (windowsPackages) null else WindowsPackageColumn.IS_INSTALLABLE
         }
 
         // search_score tie-breaker on every path so behavioral signal still
@@ -70,7 +73,7 @@ class SearchRepository {
                        language, topics,
                        latest_release_date, latest_release_tag, download_count,
                        has_installers_android, has_installers_windows,
-                       has_installers_macos, has_installers_linux, platform_releases,
+                       has_installers_macos, has_installers_linux, platform_releases, windows_package,
                        trending_score, popularity_score, search_score,
                        updated_at_gh, created_at_gh, pushed_at_gh
                 FROM repos
@@ -79,8 +82,8 @@ class SearchRepository {
             // WHERE clause skipped in browse mode -- caller wants the whole
             // catalog sorted by `sort`, not a text-matched subset.
             if (!browseMode) append(" WHERE tsv_search @@ plainto_tsquery('english', ?)")
-            if (platformColumn != null) {
-                append(if (browseMode) " WHERE " else " AND ").append("$platformColumn = true")
+            if (platformFilter != null) {
+                append(if (browseMode) " WHERE " else " AND ").append(platformFilter)
             }
             append(" ").append(orderClause).append(" LIMIT ? OFFSET ?")
         }
@@ -144,6 +147,7 @@ class SearchRepository {
                             hasInstallersMacos = rs.getBoolean("has_installers_macos"),
                             hasInstallersLinux = rs.getBoolean("has_installers_linux"),
                             platformReleases = PlatformReleasesColumn.decode(rs.getString("platform_releases")),
+                            windowsPackage = WindowsPackageColumn.decode(rs.getString("windows_package")),
                             // REAL (FLOAT4) columns materialise as java.lang.Float —
                             // `as? Double` silently nulls. Number bridge handles both.
                             trendingScore = (rs.getObject("trending_score") as? Number)?.toDouble(),

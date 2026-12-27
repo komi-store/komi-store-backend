@@ -31,7 +31,7 @@ class RepoDeleteIntegrationTest {
     private val dockerAvailable: Boolean by lazy {
         runCatching { DockerClientFactory.instance().isDockerAvailable }.getOrDefault(false)
     }
-    private val client = GitHubSearchClient(MeilisearchClient())
+    private val client = GitHubSearchClient(MeilisearchClient(), zed.rainxch.githubstore.windows.WindowsPackages())
 
     @BeforeTest
     fun setUp() {

@@ -111,6 +111,10 @@ fun Application.module() {
     val oauthCleanupWorker by inject<zed.rainxch.githubstore.oauth.OAuthCleanupWorker>()
     oauthCleanupWorker.start()
 
+    // Opens the ZIP and MSIX files the Python fetcher queued.
+    val windowsPackageWorker by inject<zed.rainxch.githubstore.windows.WindowsPackageWorker>()
+    windowsPackageWorker.start()
+
     // Synchronous load -- no coroutine. The set is small (handful of files
     // bundled in the JAR) and we want the startup log line before serving.
     // Pre-start, the registry returns an empty list, so a request that

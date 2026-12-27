@@ -4,6 +4,7 @@ import io.ktor.http.*
 import io.ktor.server.response.*
 import io.ktor.server.routing.*
 import zed.rainxch.githubstore.db.RepoRepository
+import zed.rainxch.githubstore.model.forCaller
 import zed.rainxch.githubstore.reviews.RepoRatings
 
 private val VALID_BUCKETS = setOf("privacy", "media", "productivity", "networking", "dev-tools")
@@ -31,7 +32,9 @@ fun Route.topicRoutes(repoRepository: RepoRepository, repoRatings: RepoRatings) 
             )
         }
 
-        val repos = repoRepository.findByTopicBucket(bucket, platform)
+        val windowsPackages = call.asksForWindowsPackages()
+        val repos = repoRepository.findByTopicBucket(bucket, platform, windowsPackages = windowsPackages)
+            .forCaller(platform, windowsPackages)
         call.response.header(HttpHeaders.CacheControl, "public, max-age=60, s-maxage=600")
         call.respond(repoRatings.attach(repos))
     }

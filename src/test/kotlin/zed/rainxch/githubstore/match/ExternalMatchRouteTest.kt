@@ -23,6 +23,7 @@ class ExternalMatchRouteTest {
         cache = zed.rainxch.githubstore.db.ResourceCacheRepository(),
         searchClient = zed.rainxch.githubstore.ingest.GitHubSearchClient(
             zed.rainxch.githubstore.db.MeilisearchClient(),
+            zed.rainxch.githubstore.windows.WindowsPackages(),
         ),
     ) {
         var lastSources: List<String>? = null

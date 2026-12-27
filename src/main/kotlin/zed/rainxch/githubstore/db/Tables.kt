@@ -29,6 +29,8 @@ object Repos : Table("repos") {
     val hasInstallersLinux = bool("has_installers_linux").default(false)
     // RepoResponse.platformReleases as JSON text (V22); see PlatformReleasesColumn.
     val platformReleases = text("platform_releases").nullable()
+    // WindowsPackage as JSON text (V24); see WindowsPackageColumn.
+    val windowsPackage = text("windows_package").nullable()
     val installCount = integer("install_count").default(0)
     val installSuccessRate = float("install_success_rate").nullable()
     val viewCount7d = integer("view_count_7d").default(0)

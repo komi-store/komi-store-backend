@@ -98,6 +98,9 @@ data class RepoResponse(
     // separately (latestReleaseTag is the newest release overall). Null until
     // the row is re-indexed.
     val platformReleases: Map<String, PlatformRelease>? = null,
+    // Not on the wire: clients that ask for Windows packages get them as
+    // hasInstallersWindows + platformReleases["windows"] (see forCaller).
+    @kotlinx.serialization.Transient val windowsPackage: WindowsPackage? = null,
     // null for GitHub-sourced repos (preserves the byte-identical pre-1.9.0
     // wire shape); the forge host ("codeberg.org" etc.) when this response
     // comes from the host-keyed /v1/repo proxy or the /v1/search source=...

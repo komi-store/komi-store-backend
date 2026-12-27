@@ -33,6 +33,7 @@ import zed.rainxch.githubstore.reviews.ReviewModerationStore
 import zed.rainxch.githubstore.reviews.ReviewRateLimits
 import zed.rainxch.githubstore.reviews.ReviewStore
 import zed.rainxch.githubstore.reviews.ReviewsConfig
+import zed.rainxch.githubstore.windows.WindowsPackages
 
 fun Application.configureRouting() {
     val repoRepository by inject<RepoRepository>()
@@ -63,6 +64,7 @@ fun Application.configureRouting() {
     val reviewIdentity by inject<ReviewIdentity>()
     val reviewsConfig by inject<ReviewsConfig>()
     val repoRatings by inject<RepoRatings>()
+    val windowsPackages by inject<WindowsPackages>()
 
     routing {
         rootRoutes()
@@ -82,7 +84,7 @@ fun Application.configureRouting() {
             repoRoutes(repoRepository, resourceClient, forgejoResourceClient, repoRatings)
             rateLimit(RateLimitName("search")) {
                 searchRoutes(meilisearchClient, searchRepository, githubSearchClient, searchMissRepository, searchMetrics, forgejoSearchClient, repoRatings)
-                releasesRoutes(resourceClient, forgejoResourceClient)
+                releasesRoutes(resourceClient, forgejoResourceClient, windowsPackages)
                 readmeRoutes(resourceClient)
                 userRoutes(resourceClient)
                 userReposRoutes(resourceClient)

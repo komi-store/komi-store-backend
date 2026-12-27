@@ -5,6 +5,7 @@ import io.ktor.client.call.*
 import io.ktor.client.engine.cio.*
 import io.ktor.client.plugins.contentnegotiation.*
 import io.ktor.client.request.*
+import io.ktor.client.statement.*
 import io.ktor.http.*
 import io.ktor.serialization.kotlinx.json.*
 import kotlinx.serialization.Serializable
@@ -32,6 +33,13 @@ class MeilisearchClient(
 
     private val indexName = "repos"
 
+    private companion object {
+        // WindowsPackageColumn.IS_INSTALLABLE for Meilisearch.
+        const val HAS_MORE_THAN_A_PACKAGE =
+            "windows_package.kind NOT EXISTS OR has_installers_android = true OR has_installers_windows = true" +
+                " OR has_installers_macos = true OR has_installers_linux = true"
+    }
+
     suspend fun search(
         query: String,
         platform: String? = null,
@@ -39,10 +47,15 @@ class MeilisearchClient(
         sort: String = "relevance",
         limit: Int = 20,
         offset: Int = 0,
+        windowsPackages: Boolean = false,
     ): MeiliSearchResult {
         val filter = buildList {
-            if (platform != null && hasInstallers) {
+            if (platform == "windows" && hasInstallers && windowsPackages) {
+                add("has_installers_windows = true OR windows_package.kind EXISTS")
+            } else if (platform != null && hasInstallers) {
                 add("has_installers_$platform = true")
+            } else if (!windowsPackages) {
+                add(HAS_MORE_THAN_A_PACKAGE)
             }
         }
 
@@ -56,20 +69,26 @@ class MeilisearchClient(
             else -> emptyList() // relevance = Meilisearch default ranking
         }
 
-        val response = client.post("$url/indexes/$indexName/search") {
-            header("Authorization", "Bearer $apiKey")
-            contentType(ContentType.Application.Json)
-            setBody(MeiliSearchRequest(
-                q = query,
-                filter = filter,
-                sort = sortList,
-                limit = limit,
-                offset = offset,
-            ))
+        val request = MeiliSearchRequest(q = query, filter = filter, sort = sortList, limit = limit, offset = offset)
+        var response = post(request)
+        // windows_package.kind can't be filtered on until meili_sync.py has
+        // registered it, and until then hardly any repo has a package to hide.
+        if (response.status == HttpStatusCode.BadRequest && HAS_MORE_THAN_A_PACKAGE in filter) {
+            response = post(request.copy(filter = emptyList()))
         }
 
+        // An error body decodes as "no hits"; throwing sends the caller to its
+        // Postgres fallback instead.
+        check(response.status.isSuccess()) { "Meilisearch answered ${response.status}" }
         return response.body<MeiliSearchResult>()
     }
+
+    private suspend fun post(request: MeiliSearchRequest): HttpResponse =
+        client.post("$url/indexes/$indexName/search") {
+            header("Authorization", "Bearer $apiKey")
+            contentType(ContentType.Application.Json)
+            setBody(request)
+        }
 
     suspend fun addDocuments(docs: List<MeiliRepoHit>) {
         client.post("$url/indexes/$indexName/documents") {
@@ -164,6 +183,8 @@ data class MeiliRepoHit(
     val has_installers_linux: Boolean = false,
     // Same shape as RepoResponse.platformReleases; null on docs synced before V22.
     val platform_releases: Map<String, zed.rainxch.githubstore.model.PlatformRelease>? = null,
+    // Null when the repo has a Windows installer, or no checked ZIP / MSIX app.
+    val windows_package: zed.rainxch.githubstore.model.WindowsPackage? = null,
     val trending_score: Double? = null,
     val popularity_score: Double? = null,
     // R5/R13: last commit timestamp; piped from GitHub pushed_at.
