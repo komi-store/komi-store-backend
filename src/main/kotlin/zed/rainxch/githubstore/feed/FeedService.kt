@@ -104,13 +104,13 @@ class FeedService(private val feedRepository: FeedRepository) {
         // Of the second list only the packages count as shown: recording all of
         // it would age installers that callers of the first one never saw.
         val packageIds = packages.mapTo(HashSet()) { it.repo.id }
-        val shownIds = items.map { it.id } + withPackages.map { it.id }.filter { it in packageIds }
+        val shownIds = items.take(FEED_SHOWN_SIZE).map { it.id } +
+            withPackages.take(FEED_SHOWN_SIZE).map { it.id }.filter { it in packageIds }
 
         if (firstBuildOfDay && shownIds.isNotEmpty()) {
-            // Placed-only (diversity drops some eligible repos), first-build-of-
-            // day-gated. The DB upsert also guards on last_shown < today, so a
-            // mid-day restart can't double-count. Never surfaced — a failure logs
-            // and the feed still serves.
+            // First-build-of-day-gated. The DB upsert also guards on last_shown <
+            // today, so a mid-day restart can't double-count. Never surfaced — a
+            // failure logs and the feed still serves.
             runCatching { feedRepository.recordExposure(platform, shownIds, todayEpochDay) }
                 .onFailure { log.warn("recordExposure failed for platform={} (feed still served)", platform ?: "all", it) }
         }
@@ -197,6 +197,10 @@ private const val REFRESH_INTERVAL_MS = 3 * 60 * 60 * 1000L
 // Distinct daily feed slots assembled per platform. The eligible set (~1–3k) is
 // much larger, which is what lets cooldown rotate the catalog across days.
 private const val FEED_TARGET_SIZE = 500
+
+// How far down the feed a repo still counts as shown. Few people scroll past
+// this, so the rest stay fresh and can lead tomorrow's feed.
+private const val FEED_SHOWN_SIZE = 200
 
 private fun FeedService.AssembledFeed.isStale(): Boolean =
     System.currentTimeMillis() - builtAtMs > REFRESH_INTERVAL_MS

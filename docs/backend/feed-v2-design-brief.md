@@ -4,6 +4,11 @@ Status: decision-ready, owner review required before implementation.
 Author basis: research synthesis (ranking algorithms, velocity signal, GitHub API limits, rotation/coverage, analytics product) + verification against the live tree (backend feed subsystem, ranking, workers, migrations, Hikari config; Python fetcher `db_writer.py` + `fetch_all_categories.py`).
 Scope: design document, not code. Nothing here is built yet. Package namespace is `zed.rainxch.githubstore`.
 
+**Update, December 2026.** Built and running since June. Production showed two decisions below to be wrong, and the code no longer follows them:
+
+- §4c, cooldown on the base only. The largest projects gain the most stars every day, so momentum never faded for them: 82 Android apps were in the feed on all 192 days, and the first 20 were 97 to 99% the same from one day to the next. Cooldown now covers the whole score.
+- §4c/§7, a lifetime `shown_count`. After months it is large for every good repo and says nothing. Old showings now fade with a 14-day time constant, and only the first 200 places count as shown.
+
 **Verification note (read first).** Two live-code facts shape this whole design and were checked, not assumed:
 
 1. **`SearchScore.compute()` on `main` is the OLD additive signature** — `SearchScore.kt:17-26`, `compute(stars, ctr=0.0, installSuccessRate=0.0, daysSinceRelease)` → `0.40·starFactor + 0.30·ctr + 0.20·install + 0.10·recencyFactor`. The download-aware re-weight (PR #34) is **not yet merged to main**, so this is what the code computes. Called from the feed with only `(stars, daysSinceRelease)`, ctr/install are 0, so it collapses to `0.40·starFactor + 0.10·recencyFactor`, **capped at 0.50, with no download term**. Consequence: this brief does **not** route the popularity sub-term through `SearchScore.compute` (see §4b) — and that decision holds even after #34 merges.

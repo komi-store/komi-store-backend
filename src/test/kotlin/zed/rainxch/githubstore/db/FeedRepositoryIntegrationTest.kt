@@ -1,6 +1,10 @@
 package zed.rainxch.githubstore.db
 
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import org.jetbrains.exposed.sql.Database
 import org.jetbrains.exposed.sql.transactions.TransactionManager
 import org.jetbrains.exposed.sql.transactions.transaction
@@ -11,11 +15,15 @@ import zed.rainxch.githubstore.ingest.GitHubOwner
 import zed.rainxch.githubstore.ingest.GitHubRelease
 import zed.rainxch.githubstore.ingest.GitHubRepo
 import zed.rainxch.githubstore.ingest.GitHubSearchClient
+import zed.rainxch.githubstore.ingest.VelocityAggregationWorker
+import zed.rainxch.githubstore.ranking.CooldownFactor
 import zed.rainxch.githubstore.windows.PackageVerdict
 import zed.rainxch.githubstore.windows.PostgresWindowsPackageStore
 import zed.rainxch.githubstore.windows.WindowsPackageFile
 import zed.rainxch.githubstore.windows.WindowsPackageLookup
 import zed.rainxch.githubstore.windows.WindowsPackages
+import java.sql.Connection
+import java.sql.DriverManager
 import java.time.LocalDate
 import java.time.ZoneOffset
 import kotlin.test.AfterTest
@@ -129,7 +137,7 @@ class FeedRepositoryIntegrationTest {
 
             val r1 = feed.eligiblePool("android", today).first { it.repo.id == 1L }
             assertEquals(null, r1.daysSinceShown, "never-shown repo must report null daysSinceShown")
-            assertEquals(0, r1.shownCount, "never-shown repo must report shownCount 0")
+            assertEquals(0.0, r1.shownCount, "never-shown repo must report shownCount 0")
         }
     }
 
@@ -153,8 +161,55 @@ class FeedRepositoryIntegrationTest {
             // A later day sees the repo as shown one day ago.
             val nextDay = feed.eligiblePool("android", today + 1).first { it.repo.id == 1L }
             assertEquals(1, nextDay.daysSinceShown, "next-day read should age cooldown by one day")
-            assertEquals(1, nextDay.shownCount, "shown_count should carry into the next day")
+            assertEquals(CooldownFactor.faded(1.0, days = 1), nextDay.shownCount, 1e-6, "yesterday's showing counts, slightly faded")
         }
+    }
+
+    @Test
+    fun `a rebuild later in the day ranks a shown repo like the first build did`() {
+        val feed = FeedRepository()
+        val today = LocalDate.now(ZoneOffset.UTC).toEpochDay().toInt()
+        fun inputs() = runBlocking {
+            feed.eligiblePool("android", today).first { it.repo.id == 1L }.let { it.daysSinceShown to it.shownCount }
+        }
+        runBlocking {
+            for (daysAgo in listOf(5, 2, 1)) feed.recordExposure("android", listOf(1L), today - daysAgo)
+            val firstBuild = inputs()
+            feed.recordExposure("android", listOf(1L), today)
+            val rebuild = inputs()
+
+            assertEquals(1, firstBuild.first)
+            assertEquals(firstBuild.first, rebuild.first)
+            assertEquals(firstBuild.second, rebuild.second, 1e-5)
+        }
+    }
+
+    @Test
+    fun `a capped pool keeps the best repos, not the oldest`() {
+        val today = LocalDate.now(ZoneOffset.UTC).toEpochDay().toInt()
+        val pool = runBlocking { FeedRepository().eligiblePool(platform = null, todayEpochDay = today, limit = 2) }
+        // search_score: 1 = 0.8, 2 = 0.85, 3 = 0.6, 4 = 0.4.
+        assertEquals(listOf(1L, 2L), pool.map { it.repo.id })
+        val best = runBlocking { FeedRepository().eligiblePool(platform = null, todayEpochDay = today, limit = 1) }
+        assertEquals(listOf(2L), best.map { it.repo.id })
+    }
+
+    @Test
+    fun `the feed knows how old a release is`() {
+        val today = LocalDate.now(ZoneOffset.UTC).toEpochDay().toInt()
+        val pool = runBlocking { FeedRepository().eligiblePool("android", today) }
+        assertEquals(mapOf(1L to 2, 3L to 5), pool.associate { it.repo.id to it.repo.releaseRecency })
+    }
+
+    @Test
+    fun `the list for all platforms leaves out repos with nothing to install`() {
+        execute(
+            "INSERT INTO repos (id, full_name, owner, name, html_url, stars, forks, download_count, latest_release_date) " +
+                "VALUES (300, 'n/library', 'n', 'library', 'https://github.com/n/library', 90000, 1, 0, NOW() - INTERVAL '1 day')"
+        )
+        val today = LocalDate.now(ZoneOffset.UTC).toEpochDay().toInt()
+        val pool = runBlocking { FeedRepository().eligiblePool(platform = null, todayEpochDay = today) }
+        assertEquals(setOf(1L, 2L, 3L, 4L), pool.map { it.repo.id }.toSet())
     }
 
     @Test
@@ -332,6 +387,73 @@ class FeedRepositoryIntegrationTest {
             val pool = FeedRepository().eligiblePool(platform = "android", todayEpochDay = today)
             assertEquals(30, pool.first { it.repo.id == 1L }.repo.dailyStars, "repo 1: 130 - 100 = 30")
             assertEquals(null, pool.first { it.repo.id == 3L }.repo.dailyStars, "repo 3: single snapshot → null")
+        }
+    }
+
+    @Test
+    fun `velocity waits for the day's snapshot and is computed once`() {
+        val worker = VelocityAggregationWorker()
+        val today = "(NOW() AT TIME ZONE 'UTC')::date"
+        execute("INSERT INTO repo_daily_snapshot (repo_id, snapshot_date, stars, download_count) VALUES (1, $today - 7, 100, 1000)")
+        runBlocking {
+            assertEquals(false, worker.runOnce(), "there is no snapshot for today yet")
+
+            execute("INSERT INTO repo_daily_snapshot (repo_id, snapshot_date, stars, download_count) VALUES (1, $today, 170, 8000)")
+            assertEquals(true, worker.runOnce())
+            val repo = FeedRepository().eligiblePool("android", LocalDate.now(ZoneOffset.UTC).toEpochDay().toInt())
+                .first { it.repo.id == 1L }
+            assertEquals(10.0, repo.starVelocityEwma!!, 1e-6)
+            assertEquals(1000.0, repo.dlVelocityEwma!!, 1e-6)
+
+            assertEquals(false, worker.runOnce(), "today's velocity is already there")
+        }
+    }
+
+    // In production the fetcher and requests write to `repos` all day, and the
+    // pool runs at REPEATABLE READ.
+    @Test
+    fun `velocity survives a repo changing while it runs`() {
+        val today = "(NOW() AT TIME ZONE 'UTC')::date"
+        execute(
+            "INSERT INTO repo_daily_snapshot (repo_id, snapshot_date, stars, download_count) VALUES " +
+                "(1, $today - 1, 100, 0), (1, $today, 130, 0)"
+        )
+        val manager = TransactionManager.manager
+        manager.defaultIsolationLevel = Connection.TRANSACTION_REPEATABLE_READ
+        manager.defaultMaxAttempts = 1
+
+        val postgres = container!!
+        DriverManager.getConnection(postgres.jdbcUrl, postgres.username, postgres.password).use { other ->
+            other.autoCommit = false
+            other.createStatement().use { it.execute("UPDATE repos SET stars = 131 WHERE id = 1") }
+            runBlocking {
+                val run = async(Dispatchers.IO) { VelocityAggregationWorker().runOnce() }
+                withTimeout(20_000) { while (!isBlockedOnALock()) delay(50) }
+                other.commit()
+                assertEquals(true, run.await())
+            }
+        }
+        val todayEpochDay = LocalDate.now(ZoneOffset.UTC).toEpochDay().toInt()
+        val repo = runBlocking { FeedRepository().eligiblePool("android", todayEpochDay) }.first { it.repo.id == 1L }.repo
+        assertEquals(30, repo.dailyStars)
+        assertEquals(131, repo.stargazersCount)
+    }
+
+    private fun isBlockedOnALock(): Boolean {
+        val postgres = container!!
+        return DriverManager.getConnection(postgres.jdbcUrl, postgres.username, postgres.password).use { conn ->
+            conn.createStatement().use { st ->
+                st.executeQuery("SELECT COUNT(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock'").use { rs ->
+                    rs.next() && rs.getInt(1) > 0
+                }
+            }
+        }
+    }
+
+    private fun execute(sql: String) {
+        transaction {
+            val conn = TransactionManager.current().connection.connection as Connection
+            conn.createStatement().use { it.execute(sql) }
         }
     }
 

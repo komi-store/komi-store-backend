@@ -11,6 +11,7 @@ import org.jetbrains.exposed.sql.transactions.TransactionManager
 import org.jetbrains.exposed.sql.transactions.experimental.newSuspendedTransaction
 import org.slf4j.LoggerFactory
 import zed.rainxch.githubstore.ranking.VelocityScore
+import java.sql.Connection
 import kotlin.time.Duration.Companion.hours
 import kotlin.time.Duration.Companion.minutes
 
@@ -37,7 +38,11 @@ class VelocityAggregationWorker(
     private val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
 
     private val startupDelay = 30.minutes
-    private val cycleInterval = 24.hours
+
+    // Hourly, because the fetcher writes the day's snapshot around 03:10 UTC and
+    // a 24h loop can sit just before that for weeks. A cycle with nothing to do
+    // ends after one cheap query (see isDue).
+    private val cycleInterval = 1.hours
     private val writeChunkSize = 1_000
     private val windowDays = VelocityScore.velocityWindowDays
 
@@ -64,12 +69,14 @@ class VelocityAggregationWorker(
     suspend fun runOnce(): Boolean = tryRunCycle()
 
     // Operator on-demand daily_stars fill: runs ONLY the trailing-24h star-delta
-    // UPDATE (not the full velocity cycle), returns the number of repos updated.
-    // Idempotent — safe to call repeatedly. 0 means no repo has >=2 daily
-    // snapshots yet (history still accruing). No advisory lock: the UPDATE is a
-    // single idempotent statement, so a concurrent scheduled cycle just writes
-    // the same values.
-    suspend fun runDailyStarsNow(): Int = newSuspendedTransaction(Dispatchers.IO) {
+    // UPDATE (not the full velocity cycle), returns the number of repos whose
+    // value changed. Idempotent — safe to call repeatedly. No advisory lock: the
+    // UPDATE is a single idempotent statement, so a concurrent scheduled cycle
+    // just writes the same values.
+    suspend fun runDailyStarsNow(): Int = newSuspendedTransaction(
+        Dispatchers.IO,
+        transactionIsolation = Connection.TRANSACTION_READ_COMMITTED,
+    ) {
         val conn = TransactionManager.current().connection.connection as java.sql.Connection
         writeDailyStars(conn)
     }
@@ -83,8 +90,15 @@ class VelocityAggregationWorker(
      * transaction is fine here: a once-daily pass over ~12k rows of
      * repo_daily_snapshot, a table only the fetcher writes (once/day), so
      * contention is negligible.
+     *
+     * READ COMMITTED because writeDailyStars updates thousands of `repos` rows
+     * while the fetcher and requests write to them. Under the pool's REPEATABLE
+     * READ any row they touch meanwhile fails the whole cycle (SQLSTATE 40001).
      */
-    private suspend fun tryRunCycle(): Boolean = newSuspendedTransaction(Dispatchers.IO) {
+    private suspend fun tryRunCycle(): Boolean = newSuspendedTransaction(
+        Dispatchers.IO,
+        transactionIsolation = Connection.TRANSACTION_READ_COMMITTED,
+    ) {
         val conn = TransactionManager.current().connection.connection as java.sql.Connection
         val locked = conn.prepareStatement("SELECT pg_try_advisory_xact_lock(?)").use { ps ->
             ps.setLong(1, advisoryLockId)
@@ -94,6 +108,7 @@ class VelocityAggregationWorker(
             log.info("VelocityAggregation skipped: advisory lock held by another instance")
             return@newSuspendedTransaction false
         }
+        if (!isDue(conn)) return@newSuspendedTransaction false
         val started = System.currentTimeMillis()
         // Raw 1-day star delta needs only >=2 snapshots, so compute it BEFORE the
         // velocity window gate below — which would otherwise skip young repos,
@@ -114,6 +129,16 @@ class VelocityAggregationWorker(
         log.info("VelocityAggregation cycle: {} repos scored, {} velocity rows, {} daily_stars, {} ms", scored.size, written, dailyStarsWritten, elapsed)
         true
     }
+
+    // Today's snapshot has landed and has no velocity yet.
+    private fun isDue(conn: Connection): Boolean =
+        conn.prepareStatement(
+            """
+            SELECT COUNT(*) > 0 AND COUNT(star_velocity_ewma) = 0
+            FROM repo_daily_snapshot
+            WHERE snapshot_date = (NOW() AT TIME ZONE 'UTC')::date
+            """.trimIndent()
+        ).use { ps -> ps.executeQuery().use { rs -> rs.next() && rs.getBoolean(1) } }
 
     // Raw trailing-24h star delta onto repos.daily_stars: today's snapshot stars
     // minus the immediately-prior snapshot's, floored at 0 (an un-star is not
@@ -140,6 +165,7 @@ class VelocityAggregationWorker(
             FROM today t
             JOIN prev p ON p.repo_id = t.repo_id
             WHERE r.id = t.repo_id
+              AND r.daily_stars IS DISTINCT FROM GREATEST(t.stars - p.prev_stars, 0)
             """.trimIndent()
         ).use { it.executeUpdate() }
 

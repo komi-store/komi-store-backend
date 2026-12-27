@@ -8,12 +8,12 @@ import kotlin.math.ln
  * Feed-v2 read-path ranking. Turns a pool of ALREADY-ELIGIBLE repos (the quality
  * gate is a SQL WHERE upstream — junk never reaches here) into a ranked list by
  *
- *   final_rank_key = W_MOMENTUM·momentum + cooldown · (W_POPULARITY·popularity + W_RECENCY·recency)
+ *   final_rank_key = cooldown · (W_MOMENTUM·momentum + W_POPULARITY·popularity + W_RECENCY·recency)
  *
- * Cooldown multiplies ONLY the base (popularity + recency), never momentum: a
- * genuine ongoing surge must not fight its own exposure penalty (else a spiking
- * repo gets shown, demoted while still surging, and drops out). Momentum is the
- * short-lived "what's hot" overlay; the base × cooldown drives long-tail rotation.
+ * Cooldown covers momentum too. The largest projects gain the most stars every
+ * single day, so exempting momentum kept the same ones on top for 192 days in a
+ * row. A real surge still leads the day it is found and comes back within days;
+ * the trending list is where it stays.
  *
  * Weights are declared on terms that each genuinely span [0, 1] — momentum is
  * rescaled out of the logistic's true [0.047, 0.953] range, popularity/recency
@@ -59,7 +59,7 @@ object FeedRankScorer {
         val downloads: Long,
         val daysSinceRelease: Double?,
         val daysSinceShown: Int?,
-        val shownCount: Int,
+        val shownCount: Double,
     )
 
     data class Ranked(
@@ -83,7 +83,7 @@ object FeedRankScorer {
             val recency = r.daysSinceRelease?.let { exp(-it / RELEASE_HALFLIFE_DAYS).coerceIn(0.0, 1.0) } ?: 0.0
             val base = W_POPULARITY * popularity + W_RECENCY * recency
             val cooldown = CooldownFactor.factor(r.daysSinceShown, r.shownCount)
-            val key = W_MOMENTUM * momentum + cooldown * base
+            val key = cooldown * (W_MOMENTUM * momentum + base)
             Ranked(r.id, key, momentum, popularity, recency, cooldown)
         }.sortedByDescending { it.key }
     }
