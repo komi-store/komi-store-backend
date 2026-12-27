@@ -51,8 +51,9 @@ class WindowsPackageReaderTest {
         }
     }
 
+    // Editing a release's tag moves the URL but keeps the asset id.
     @Test
-    fun `a deleted file holds nothing`() {
-        assertEquals(PackageVerdict.NONE, inspect { respond("", HttpStatusCode.NotFound) })
+    fun `a missing file is not a verdict`() {
+        assertFailsWith<IOException> { inspect { respond("", HttpStatusCode.NotFound) } }
     }
 }

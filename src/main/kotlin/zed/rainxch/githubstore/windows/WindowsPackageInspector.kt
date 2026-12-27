@@ -39,6 +39,10 @@ object WindowsPackageInspector {
     private const val MAX_SIGNATURE_SIZE = 256 * 1024
     private const val MAX_PROGRAMS_OPENED = 4
 
+    // Far above any real path. ZIP allows 64 KB, which would let one file keep
+    // the name checks busy for minutes.
+    private const val MAX_NAME_LENGTH = 1024
+
     private const val DOS_HEADER_SIZE = 64
     private const val PE_SIGNATURE = 0x00004550L
     private const val SUBSYSTEM_OFFSET = 92
@@ -48,7 +52,7 @@ object WindowsPackageInspector {
 
     // Programs that ship next to an app and are not the app.
     private val helperProgram = Regex(
-        "(^|/)unins|crashpad|crash.?report|crash.?handler|vc_?redist|dotnet.*install|createdump|elevate|" +
+        "(^|/)unins|crashpad|crash.?report|crash.?handler|vc_?redist|dotnet[^/]{0,40}install|createdump|elevate|" +
             "squirrel|updater?\\.exe$|notification_helper|chrome_proxy",
         RegexOption.IGNORE_CASE,
     )
@@ -64,7 +68,8 @@ object WindowsPackageInspector {
 
     private suspend fun inspectZip(entries: List<Entry>, size: Long, source: PackageSource): PackageVerdict {
         val programs = entries.filter {
-            it.name.endsWith(".exe", ignoreCase = true) && it.size > 0 && !helperProgram.containsMatchIn(it.name)
+            it.name.length <= MAX_NAME_LENGTH && it.name.endsWith(".exe", ignoreCase = true) && it.size > 0 &&
+                !helperProgram.containsMatchIn(it.name)
         }
         val topLevel = programs.minOfOrNull { it.depth } ?: 0
         val likeliest = programs

@@ -5,6 +5,7 @@ import io.ktor.client.call.*
 import io.ktor.client.engine.cio.*
 import io.ktor.client.plugins.contentnegotiation.*
 import io.ktor.client.request.*
+import io.ktor.client.statement.*
 import io.ktor.http.*
 import io.ktor.serialization.kotlinx.json.*
 import kotlinx.serialization.Serializable
@@ -32,6 +33,13 @@ class MeilisearchClient(
 
     private val indexName = "repos"
 
+    private companion object {
+        // WindowsPackageColumn.IS_INSTALLABLE for Meilisearch.
+        const val HAS_MORE_THAN_A_PACKAGE =
+            "windows_package.kind NOT EXISTS OR has_installers_android = true OR has_installers_windows = true" +
+                " OR has_installers_macos = true OR has_installers_linux = true"
+    }
+
     suspend fun search(
         query: String,
         platform: String? = null,
@@ -46,6 +54,8 @@ class MeilisearchClient(
                 add("has_installers_windows = true OR windows_package.kind EXISTS")
             } else if (platform != null && hasInstallers) {
                 add("has_installers_$platform = true")
+            } else if (!windowsPackages) {
+                add(HAS_MORE_THAN_A_PACKAGE)
             }
         }
 
@@ -59,24 +69,26 @@ class MeilisearchClient(
             else -> emptyList() // relevance = Meilisearch default ranking
         }
 
-        val response = client.post("$url/indexes/$indexName/search") {
-            header("Authorization", "Bearer $apiKey")
-            contentType(ContentType.Application.Json)
-            setBody(MeiliSearchRequest(
-                q = query,
-                filter = filter,
-                sort = sortList,
-                limit = limit,
-                offset = offset,
-            ))
+        val request = MeiliSearchRequest(q = query, filter = filter, sort = sortList, limit = limit, offset = offset)
+        var response = post(request)
+        // windows_package.kind can't be filtered on until meili_sync.py has
+        // registered it, and until then hardly any repo has a package to hide.
+        if (response.status == HttpStatusCode.BadRequest && HAS_MORE_THAN_A_PACKAGE in filter) {
+            response = post(request.copy(filter = emptyList()))
         }
 
-        // An error body decodes as "no hits". The windows_package filter is
-        // refused until meili_sync.py has registered the attribute; throwing
-        // sends the caller to its Postgres fallback instead.
+        // An error body decodes as "no hits"; throwing sends the caller to its
+        // Postgres fallback instead.
         check(response.status.isSuccess()) { "Meilisearch answered ${response.status}" }
         return response.body<MeiliSearchResult>()
     }
+
+    private suspend fun post(request: MeiliSearchRequest): HttpResponse =
+        client.post("$url/indexes/$indexName/search") {
+            header("Authorization", "Bearer $apiKey")
+            contentType(ContentType.Application.Json)
+            setBody(request)
+        }
 
     suspend fun addDocuments(docs: List<MeiliRepoHit>) {
         client.post("$url/indexes/$indexName/documents") {

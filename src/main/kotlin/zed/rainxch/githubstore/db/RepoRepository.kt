@@ -81,7 +81,11 @@ class RepoRepository {
 
     // The fetcher's Windows lists also hold repos that ship only a ZIP or MSIX.
     private fun servedOn(platform: String, windowsPackages: Boolean): Op<Boolean> =
-        if (platform == "windows" && !windowsPackages) Op.build { Repos.hasInstallersWindows eq true } else Op.TRUE
+        if (platform == "windows" && !windowsPackages) {
+            Op.build { Repos.windowsPackage.isNull() or (Repos.hasInstallersWindows eq true) }
+        } else {
+            Op.TRUE
+        }
 
     private fun ResultRow.toRepoResponse(category: String? = null): RepoResponse {
         val releaseDateStr = this[Repos.latestReleaseDate]?.toString()

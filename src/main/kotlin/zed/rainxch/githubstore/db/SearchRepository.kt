@@ -36,7 +36,7 @@ class SearchRepository {
                 else "has_installers_windows = true"
             "macos" -> "has_installers_macos = true"
             "linux" -> "has_installers_linux = true"
-            else -> null
+            else -> if (windowsPackages) null else WindowsPackageColumn.IS_INSTALLABLE
         }
 
         // search_score tie-breaker on every path so behavioral signal still

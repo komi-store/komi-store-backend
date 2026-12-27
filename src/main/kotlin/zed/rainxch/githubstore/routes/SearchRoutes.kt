@@ -180,7 +180,7 @@ fun Route.searchRoutes(
                 limit = limit,
                 offset = offset,
                 windowsPackages = windowsPackages,
-            ).forCaller(platform, windowsPackages)
+            ).forCaller(platform, windowsPackages, commandLineTools = true)
             val elapsed = (System.currentTimeMillis() - startTime).toInt()
             metrics.recordPostgresFallback(items.size, elapsed)
             call.response.header(HttpHeaders.CacheControl, "public, max-age=15, s-maxage=30")
@@ -203,7 +203,7 @@ fun Route.searchRoutes(
                 windowsPackages = windowsPackages,
             )
 
-            var items = result.hits.map { it.toRepoResponse() }.forCaller(platform, windowsPackages)
+            var items = result.hits.map { it.toRepoResponse() }.forCaller(platform, windowsPackages, commandLineTools = true)
             var totalHits = result.estimatedTotalHits
             var source = "meilisearch"
             var passthroughAttempted = false
@@ -226,7 +226,7 @@ fun Route.searchRoutes(
                     val newItems = githubResults.filter { it.id !in existingIds }
                     items = (items + newItems).sortedByDescending { it.stargazersCount }
                     totalHits = items.size
-                    source = if (items.size > result.hits.size) "meilisearch+github" else "meilisearch"
+                    source = if (newItems.isNotEmpty()) "meilisearch+github" else "meilisearch"
                 }
             }
 
@@ -264,7 +264,7 @@ fun Route.searchRoutes(
                 limit = limit,
                 offset = offset,
                 windowsPackages = windowsPackages,
-            ).forCaller(platform, windowsPackages)
+            ).forCaller(platform, windowsPackages, commandLineTools = true)
             val elapsed = (System.currentTimeMillis() - startTime).toInt()
 
             metrics.recordPostgresFallback(items.size, elapsed)

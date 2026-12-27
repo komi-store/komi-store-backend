@@ -43,6 +43,18 @@ class WindowsPackageTest {
     }
 
     @Test
+    fun `command-line tools only count where people search`() {
+        val tool = repo("tool", pkg = "cli")
+        val toolAndMac = repo("mixed-tool", macos = true, pkg = "cli")
+        val tools = listOf(tool, toolAndMac)
+        assertEquals(emptyList(), tools.forCaller(platform = "windows", windowsPackages = true))
+        assertEquals(listOf(toolAndMac), tools.forCaller(platform = null, windowsPackages = true))
+        val searched = tools.forCaller(platform = "windows", windowsPackages = true, commandLineTools = true)
+        assertEquals(listOf(true, true), searched.map { it.hasInstallersWindows })
+        assertEquals(emptyList(), tools.forCaller(platform = "windows", windowsPackages = false, commandLineTools = true))
+    }
+
+    @Test
     fun `other callers see what they saw before`() {
         assertEquals(listOf(exe), all.forCaller(platform = "windows", windowsPackages = false))
         assertEquals(listOf(exe, zipAndMac), all.forCaller(platform = null, windowsPackages = false))

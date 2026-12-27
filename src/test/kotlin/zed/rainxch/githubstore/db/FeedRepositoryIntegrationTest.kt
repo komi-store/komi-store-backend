@@ -7,9 +7,15 @@ import org.jetbrains.exposed.sql.transactions.transaction
 import org.junit.Assume.assumeTrue
 import org.testcontainers.DockerClientFactory
 import org.testcontainers.containers.PostgreSQLContainer
+import zed.rainxch.githubstore.ingest.GitHubOwner
+import zed.rainxch.githubstore.ingest.GitHubRelease
+import zed.rainxch.githubstore.ingest.GitHubRepo
+import zed.rainxch.githubstore.ingest.GitHubSearchClient
 import zed.rainxch.githubstore.windows.PackageVerdict
 import zed.rainxch.githubstore.windows.PostgresWindowsPackageStore
 import zed.rainxch.githubstore.windows.WindowsPackageFile
+import zed.rainxch.githubstore.windows.WindowsPackageLookup
+import zed.rainxch.githubstore.windows.WindowsPackages
 import java.time.LocalDate
 import java.time.ZoneOffset
 import kotlin.test.AfterTest
@@ -247,12 +253,34 @@ class FeedRepositoryIntegrationTest {
         assertEquals(emptySet(), found(windowsPackages = false).map { it.id }.toSet())
         assertEquals(setOf(201L, 202L, 203L), found(windowsPackages = true).map { it.id }.toSet())
         assertEquals("v1", found(windowsPackages = true).first().windowsPackage?.tag)
+        // Without a platform the limit applies after the packages are gone.
+        val everywhere = runBlocking { SearchRepository().search("zipped", platform = null, limit = 1) }
+        assertEquals(listOf(203L), everywhere.map { it.id })
 
         fun category(windowsPackages: Boolean) = runBlocking {
             RepoRepository().findByCategory("trending", "windows", windowsPackages = windowsPackages).map { it.id }.toSet()
         }
         assertEquals(emptySet(), category(windowsPackages = false))
         assertEquals(setOf(201L, 202L, 203L), category(windowsPackages = true))
+    }
+
+    @Test
+    fun `a lookup that learned nothing keeps the package a repo has`() {
+        seedWindowsPackages()
+        val client = GitHubSearchClient(MeilisearchClient(), WindowsPackages())
+        fun storedAfter(lookup: WindowsPackageLookup) = runBlocking {
+            client.persist(
+                GitHubSearchClient.RepoWithRelease(
+                    repo = GitHubRepo(201, "p201", "p/201", GitHubOwner("p"), htmlUrl = "https://github.com/p/201"),
+                    release = GitHubRelease(tagName = "v2"),
+                    platformFlags = emptyMap(),
+                    windowsPackage = lookup,
+                )
+            )
+            RepoRepository().findByOwnerAndName("p", "p201")?.windowsPackage?.tag
+        }
+        assertEquals("v1", storedAfter(WindowsPackageLookup(found = null, isComplete = false)))
+        assertEquals(null, storedAfter(WindowsPackageLookup(found = null, isComplete = true)))
     }
 
     @Test

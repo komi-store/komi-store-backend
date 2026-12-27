@@ -7,6 +7,8 @@ import kotlin.random.Random
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertTrue
+import kotlin.time.Duration.Companion.seconds
+import kotlin.time.measureTimedValue
 
 class WindowsPackageInspectorTest {
 
@@ -97,6 +99,14 @@ class WindowsPackageInspectorTest {
             inspect(damaged)
         }
         for (length in listOf(1, 21, 22, 100, zip.size / 2)) inspect(zip.copyOf(length))
+    }
+
+    @Test
+    fun `endless names cost no time`() {
+        val zip = zipOf("dotnet".repeat(10_000) + ".exe" to program(WINDOW), "tool.exe" to program(TERMINAL))
+        val (verdict, time) = measureTimedValue { inspect(zip) }
+        assertEquals(PackageVerdict.CLI, verdict)
+        assertTrue(time < 5.seconds, "took $time")
     }
 
     @Test

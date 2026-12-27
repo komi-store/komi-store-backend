@@ -22,6 +22,8 @@ data class WindowsPackageResponse(
     // False while the server is still opening the files; ask again later.
     val checked: Boolean,
     val windowsPackage: WindowsPackage? = null,
+    // The files of that release that hold the program, not its symbols or SDK.
+    val files: List<String> = emptyList(),
 )
 
 fun Route.releasesRoutes(
@@ -60,7 +62,7 @@ fun Route.releasesRoutes(
             HttpHeaders.CacheControl,
             if (lookup.isComplete) "public, max-age=30, s-maxage=60" else "no-store",
         )
-        call.respond(WindowsPackageResponse(checked = lookup.isComplete, windowsPackage = lookup.found))
+        call.respond(WindowsPackageResponse(lookup.isComplete, lookup.found, lookup.files))
     }
 
     get("/releases/{owner}/{name}") {

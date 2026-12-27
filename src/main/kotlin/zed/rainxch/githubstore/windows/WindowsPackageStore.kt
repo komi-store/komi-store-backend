@@ -10,10 +10,10 @@ interface WindowsPackageStore {
     suspend fun save(file: WindowsPackageFile, verdict: PackageVerdict)
 
     // The file could not be read this time; it stays queued until it has failed
-    // a few times.
+    // a few times. The fetcher offers it again on its next run.
     suspend fun recordFailure(file: WindowsPackageFile)
 
-    // Files nobody has opened yet, newest first.
+    // Files nobody has opened yet, untried ones first, then the newest.
     suspend fun queued(limit: Int): List<WindowsPackageFile>
 }
 
@@ -57,7 +57,10 @@ class PostgresWindowsPackageStore : WindowsPackageStore {
             """
             INSERT INTO windows_package_checks (asset_id, name, url, size, attempts)
             VALUES (?, ?, ?, ?, 1)
-            ON CONFLICT (asset_id) DO UPDATE SET attempts = windows_package_checks.attempts + 1
+            ON CONFLICT (asset_id) DO UPDATE SET
+                name = EXCLUDED.name,
+                url = EXCLUDED.url,
+                attempts = windows_package_checks.attempts + 1
             """.trimIndent()
         ).use { ps ->
             ps.setLong(1, file.assetId)
@@ -73,7 +76,7 @@ class PostgresWindowsPackageStore : WindowsPackageStore {
             """
             SELECT asset_id, name, url, size FROM windows_package_checks
             WHERE verdict IS NULL AND attempts < $MAX_ATTEMPTS
-            ORDER BY asset_id DESC LIMIT ?
+            ORDER BY attempts, asset_id DESC LIMIT ?
             """.trimIndent()
         ).use { ps ->
             ps.setInt(1, limit)

@@ -2,6 +2,7 @@ package zed.rainxch.githubstore.windows
 
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import zed.rainxch.githubstore.ingest.GitHubAsset
 import zed.rainxch.githubstore.ingest.GitHubRelease
 import zed.rainxch.githubstore.model.WindowsPackage
@@ -13,6 +14,8 @@ import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
+import kotlin.time.Duration
+import kotlin.time.Duration.Companion.seconds
 
 class WindowsPackagesTest {
 
@@ -99,6 +102,49 @@ class WindowsPackagesTest {
         val releases = listOf(release("v1", "2026-09-01T00:00:00Z", "cli-windows.zip", "gui-windows.zip"))
         val lookup = packages { if ("gui" in it.name) PackageVerdict.APP else PackageVerdict.CLI }.find(releases, true)
         assertEquals("app", lookup.found?.kind)
+        assertEquals(listOf("gui-windows.zip"), lookup.files)
+    }
+
+    @Test
+    fun `a command-line tool does not decide while the file next to it is unread`() = runBlocking {
+        val releases = listOf(
+            release("v2", "2026-09-02T00:00:00Z", "cli-windows.zip", "gui-windows.zip"),
+            release("v1", "2026-09-01T00:00:00Z", "gui-windows.zip"),
+        )
+        store.saved[3L] = PackageVerdict.APP
+        val lookup = packages {
+            if ("gui" in it.name) throw IOException("timeout") else PackageVerdict.CLI
+        }.find(releases, check = true)
+        assertEquals(WindowsPackage("app", "v1", "2026-09-01T00:00:00Z"), lookup.found)
+        assertFalse(lookup.isComplete)
+        assertTrue(lookup.isSettled)
+    }
+
+    @Test
+    fun `a caller without time left still gets the file opened for the next one`() = runBlocking {
+        val releases = listOf(release("v1", "2026-09-01T00:00:00Z", "app-win64.zip"))
+        val packages = packages { PackageVerdict.APP }
+
+        val first = packages.find(releases, check = true, wait = Duration.ZERO)
+        assertFalse(first.isSettled)
+
+        withTimeout(5.seconds) { while (store.saved.isEmpty()) delay(10) }
+        assertEquals("v1", packages.find(releases, check = false).found?.tag)
+    }
+
+    @Test
+    fun `a database that is down leaves the repo unsettled`() = runBlocking {
+        val broken = object : WindowsPackageStore {
+            override suspend fun verdicts(assetIds: List<Long>): Map<Long, PackageVerdict> = fail()
+            override suspend fun save(file: WindowsPackageFile, verdict: PackageVerdict): Unit = fail()
+            override suspend fun recordFailure(file: WindowsPackageFile): Unit = fail()
+            private fun fail(): Nothing = throw IOException("no database")
+            override suspend fun queued(limit: Int) = (1L..3L).map { WindowsPackageFile(it, "app.zip", "", 1000) }
+        }
+        val packages = WindowsPackages(broken) { PackageVerdict.APP }
+        val lookup = packages.find(listOf(release("v1", "2026-09-01T00:00:00Z", "app-win64.zip")), check = true)
+        assertFalse(lookup.isSettled)
+        assertEquals(3, packages.checkQueued(limit = 60))
     }
 
     @Test

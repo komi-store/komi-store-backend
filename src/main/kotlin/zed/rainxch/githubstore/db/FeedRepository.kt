@@ -303,7 +303,7 @@ class FeedRepository {
         append(" AND r.latest_release_date IS NOT NULL")
         append(" AND r.latest_release_date > NOW() - make_interval(days => ?)")
         // Window apps shipped as a ZIP or MSIX count as Windows here; FeedService
-        // drops them for callers that did not ask. Command-line tools stay out.
+        // ranks without them for callers that did not ask. Command-line tools stay out.
         when (platformColumn) {
             null -> append(
                 " AND (r.windows_package IS NULL OR $WINDOWS_APP_PACKAGE OR r.has_installers_android" +
@@ -347,7 +347,7 @@ class FeedRepository {
             // token produced `WHEREtrending_score` and a Postgres syntax error
             // in the first deployed build.
             append(" WHERE ").append(where)
-            if (platformColumn != null) append(" AND $platformColumn = true")
+            append(" AND ").append(platformColumn?.let { "$it = true" } ?: WindowsPackageColumn.IS_INSTALLABLE)
             append(" ORDER BY ").append(orderBy).append(" LIMIT ?")
         }
 

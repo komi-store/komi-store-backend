@@ -19,13 +19,27 @@ data class WindowsPackage(
 }
 
 // What one caller may see. Clients that ask for Windows packages get them as
-// Windows support like any installer. Everyone else, v1.9.4 and older included,
-// cannot save a ZIP, so repos that offer Windows nothing else are left out.
-fun List<RepoResponse>.forCaller(platform: String?, windowsPackages: Boolean): List<RepoResponse> = when {
-    windowsPackages -> map { it.countingWindowsPackage() }
-    platform == "windows" -> filter { it.hasInstallersWindows }
-    else -> filterNot { it.shipsOnlyWindowsPackage() }
+// Windows support like any installer; command-line tools only where people
+// search for something by name. Everyone else, v1.9.4 and older included, cannot
+// save a ZIP, so repos that are only listed because of one are left out.
+fun List<RepoResponse>.forCaller(
+    platform: String?,
+    windowsPackages: Boolean,
+    commandLineTools: Boolean = false,
+): List<RepoResponse> = mapNotNull { repo ->
+    val isPackageWanted =
+        windowsPackages && (commandLineTools || repo.windowsPackage?.kind != WindowsPackage.KIND_CLI)
+    when {
+        isPackageWanted -> repo.countingWindowsPackage()
+        repo.isListedForPackage(platform) -> null
+        else -> repo
+    }
 }
+
+// True when nothing but a ZIP or MSIX puts this repo in a list for `platform`.
+fun RepoResponse.isListedForPackage(platform: String?): Boolean =
+    windowsPackage != null && !hasInstallersWindows &&
+        (platform == "windows" || !(hasInstallersAndroid || hasInstallersMacos || hasInstallersLinux))
 
 private fun RepoResponse.countingWindowsPackage(): RepoResponse {
     if (windowsPackage == null || hasInstallersWindows) return this
@@ -35,7 +49,3 @@ private fun RepoResponse.countingWindowsPackage(): RepoResponse {
         platformReleases = platformReleases.orEmpty() + ("windows" to release),
     )
 }
-
-private fun RepoResponse.shipsOnlyWindowsPackage(): Boolean =
-    windowsPackage != null &&
-        !hasInstallersAndroid && !hasInstallersWindows && !hasInstallersMacos && !hasInstallersLinux

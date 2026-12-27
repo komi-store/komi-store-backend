@@ -29,7 +29,7 @@ class WindowsPackageReader(
     }
 
     suspend fun inspect(file: WindowsPackageFile): PackageVerdict {
-        val location = resolve(file.url) ?: return PackageVerdict.NONE
+        val location = resolve(file.url)
         return WindowsPackageInspector.inspect(file.name, file.size) { offset, length ->
             readRange(location, offset, length)
         }
@@ -37,8 +37,10 @@ class WindowsPackageReader(
 
     // github.com answers an asset URL with a redirect to a signed URL on the
     // file host (after another one when the repo was renamed). Resolved once so
-    // the ranges don't each go through github.com. Null when the file is gone.
-    private suspend fun resolve(url: String): Url? {
+    // the ranges don't each go through github.com. A missing file is a failed
+    // read and not a verdict: editing a release's tag moves the URL but keeps
+    // the asset id.
+    private suspend fun resolve(url: String): Url {
         var current = Url(url)
         repeat(MAX_REDIRECTS) {
             if (current.protocol != URLProtocol.HTTPS) throw IOException("Not an https URL")
@@ -52,7 +54,6 @@ class WindowsPackageReader(
                 in 300..399 -> current = Url(
                     response.headers[HttpHeaders.Location] ?: throw IOException("Redirect without a location")
                 )
-                404, 410 -> return null
                 else -> throw IOException("Asset URL answered ${response.status}")
             }
         }

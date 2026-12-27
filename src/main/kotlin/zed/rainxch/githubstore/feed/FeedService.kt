@@ -7,6 +7,7 @@ import zed.rainxch.githubstore.db.EligibleRepo
 import zed.rainxch.githubstore.db.FeedRepository
 import zed.rainxch.githubstore.model.RepoResponse
 import zed.rainxch.githubstore.model.forCaller
+import zed.rainxch.githubstore.model.isListedForPackage
 import zed.rainxch.githubstore.ranking.FeedRankScorer
 import zed.rainxch.githubstore.topics.TopicCodeMapper
 import zed.rainxch.githubstore.util.FeatureFlags
@@ -29,7 +30,10 @@ class FeedService(private val feedRepository: FeedRepository) {
     private val log = LoggerFactory.getLogger(FeedService::class.java)
 
     data class AssembledFeed(
+        // Ranked without repos that are only listed for a ZIP or MSIX, so callers
+        // that can't save one get the feed they always got.
         val items: List<RepoResponse>,
+        val itemsWithWindowsPackages: List<RepoResponse>,
         val rotation: String,
         val generatedAt: String,
         val builtAtMs: Long,
@@ -44,9 +48,7 @@ class FeedService(private val feedRepository: FeedRepository) {
     suspend fun page(platform: String?, page: Int, limit: Int, windowsPackages: Boolean = false): FeedPage {
         val today = LocalDate.now(ZoneOffset.UTC)
         val feed = feedFor(platform, today)
-        // One assembled feed for both kinds of caller, narrowed before paging
-        // so every page is full.
-        val items = feed.items.forCaller(platform, windowsPackages)
+        val items = if (windowsPackages) feed.itemsWithWindowsPackages else feed.items
 
         val fromIndex = (page - 1) * limit
         val slice = if (fromIndex >= items.size) emptyList() else {
@@ -95,35 +97,46 @@ class FeedService(private val feedRepository: FeedRepository) {
     private suspend fun buildV2(platform: String?, day: LocalDate, firstBuildOfDay: Boolean): AssembledFeed {
         val todayEpochDay = day.toEpochDay().toInt()
         val eligible = feedRepository.eligiblePool(platform, todayEpochDay)
-        val byId = eligible.associateBy { it.repo.id }
-        val ranked = FeedRankScorer.rank(eligible.map { it.toScorerInput() })
-        val ordered = ranked.mapNotNull { byId[it.id]?.repo }
-        val items = FeedAssembler.applyDiversity(ordered, targetSize = FEED_TARGET_SIZE)
+        val (packages, installers) = eligible.partition { it.repo.isListedForPackage(platform) }
+        val items = place(installers)
+        val withPackages = if (packages.isEmpty()) items else place(eligible)
 
-        if (firstBuildOfDay && items.isNotEmpty()) {
+        // Of the second list only the packages count as shown: recording all of
+        // it would age installers that callers of the first one never saw.
+        val packageIds = packages.mapTo(HashSet()) { it.repo.id }
+        val shownIds = items.map { it.id } + withPackages.map { it.id }.filter { it in packageIds }
+
+        if (firstBuildOfDay && shownIds.isNotEmpty()) {
             // Placed-only (diversity drops some eligible repos), first-build-of-
             // day-gated. The DB upsert also guards on last_shown < today, so a
             // mid-day restart can't double-count. Never surfaced — a failure logs
             // and the feed still serves.
-            runCatching { feedRepository.recordExposure(platform, items.map { it.id }, todayEpochDay) }
+            runCatching { feedRepository.recordExposure(platform, shownIds, todayEpochDay) }
                 .onFailure { log.warn("recordExposure failed for platform={} (feed still served)", platform ?: "all", it) }
         }
 
         log.info(
-            "Feed v2 assembled: key={}:{} eligible={} placed={} firstBuild={}",
-            platform ?: "all", day, eligible.size, items.size, firstBuildOfDay,
+            "Feed v2 assembled: key={}:{} eligible={} packages={} placed={} firstBuild={}",
+            platform ?: "all", day, eligible.size, packages.size, items.size, firstBuildOfDay,
         )
         return AssembledFeed(
             items = items,
+            itemsWithWindowsPackages = withPackages.forCaller(platform, windowsPackages = true),
             rotation = day.toString(),
             generatedAt = Instant.now().toString(),
             builtAtMs = System.currentTimeMillis(),
         )
     }
 
+    private fun place(eligible: List<EligibleRepo>): List<RepoResponse> {
+        val byId = eligible.associateBy { it.repo.id }
+        val ranked = FeedRankScorer.rank(eligible.map { it.toScorerInput() })
+        return FeedAssembler.applyDiversity(ranked.mapNotNull { byId[it.id]?.repo }, targetSize = FEED_TARGET_SIZE)
+    }
+
     // Legacy v1.5 path: four capped quality-axis pools + topic buckets,
     // interleaved by a daily-seeded shuffle. Reachable via FEED_V2_RANKING=false
-    // for instant rollback.
+    // for instant rollback. Lists no ZIP or MSIX apps.
     private suspend fun buildLegacy(platform: String?, day: LocalDate): AssembledFeed {
         val pools = mapOf(
             FeedAssembler.Pool.TRENDING to feedRepository.trendingPool(platform),
@@ -150,6 +163,7 @@ class FeedService(private val feedRepository: FeedRepository) {
         )
         return AssembledFeed(
             items = items,
+            itemsWithWindowsPackages = items.forCaller(platform, windowsPackages = true),
             rotation = day.toString(),
             generatedAt = Instant.now().toString(),
             builtAtMs = System.currentTimeMillis(),
