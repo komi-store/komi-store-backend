@@ -48,7 +48,7 @@ class FeedCoverageSimulationTest {
     // when never shown). Reused by both arms so they differ ONLY in cooldown.
     private val base: Map<Long, Double> = run {
         val ranked = FeedRankScorer.rank(
-            repos.map { FeedRankScorer.Input(it.id, null, null, it.stars, it.downloads, it.relDays, null, 0) }
+            repos.map { FeedRankScorer.Input(it.id, null, null, it.stars, it.downloads, it.relDays, null, 0.0) }
         )
         ranked.associate { it.id to (FeedRankScorer.W_POPULARITY * it.popularity + FeedRankScorer.W_RECENCY * it.recency) }
     }
@@ -124,7 +124,7 @@ class FeedCoverageSimulationTest {
                     )
                 }
             )
-            ranked.take(200).forEach { r ->
+            ranked.take(50).forEach { r ->
                 shownBefore[r.id] = lastShown[r.id]?.let { CooldownFactor.faded(shownBefore.getValue(r.id) + 1, day - it) } ?: 0.0
                 lastShown[r.id] = day
             }

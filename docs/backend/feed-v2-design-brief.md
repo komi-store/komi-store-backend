@@ -7,7 +7,7 @@ Scope: design document, not code. Nothing here is built yet. Package namespace i
 **Update, December 2026.** Built and running since June. Production showed two decisions below to be wrong, and the code no longer follows them:
 
 - §4c, cooldown on the base only. The largest projects gain the most stars every day, so momentum never faded for them: 82 Android apps were in the feed on all 192 days, and the first 20 were 97 to 99% the same from one day to the next. Cooldown now covers the whole score.
-- §4c/§7, a lifetime `shown_count`. After months it is large for every good repo and says nothing. Old showings now fade with a 14-day time constant, and only the first 200 places count as shown.
+- §4c/§7, a lifetime `shown_count`. After months it is large for every good repo and says nothing. Old showings now fade with a 14-day time constant, and only the first 50 places count as shown.
 
 **Verification note (read first).** Two live-code facts shape this whole design and were checked, not assumed:
 

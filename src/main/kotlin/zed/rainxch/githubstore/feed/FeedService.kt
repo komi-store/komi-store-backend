@@ -199,8 +199,9 @@ private const val REFRESH_INTERVAL_MS = 3 * 60 * 60 * 1000L
 private const val FEED_TARGET_SIZE = 500
 
 // How far down the feed a repo still counts as shown. Few people scroll past
-// this, so the rest stay fresh and can lead tomorrow's feed.
-private const val FEED_SHOWN_SIZE = 200
+// this. Counting more would use up good repos nobody saw, and tomorrow's feed
+// would open with what is left.
+private const val FEED_SHOWN_SIZE = 50
 
 private fun FeedService.AssembledFeed.isStale(): Boolean =
     System.currentTimeMillis() - builtAtMs > REFRESH_INTERVAL_MS
