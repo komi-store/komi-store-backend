@@ -16,15 +16,14 @@ import java.time.LocalDate
 import java.time.ZoneOffset
 import java.util.concurrent.ConcurrentHashMap
 
-// Assembles and caches the daily feed per platform. The shuffle SEED is
-// daily (rotation tag = UTC date, stable client cache keys, one big CDN
-// window), but the assembled snapshot is rebuilt every REFRESH_INTERVAL so
-// data the VPS new-releases cron lands intraday (every 3h) reaches the feed
-// the same day instead of waiting for the next rotation. Same seed +
-// mostly-same pool data = stable order with fresh releases folded in — not
-// a reshuffle, so mid-pagination tear stays negligible.
-// Restart-volatile by design: a fresh container rebuilds on first request
-// (~4 cheap indexed queries against 12k rows).
+// Assembles and caches the daily feed per platform. The rotation is daily
+// (rotation tag = UTC date, stable client cache keys, one big CDN window), but
+// the assembled snapshot is rebuilt every REFRESH_INTERVAL so data the VPS
+// new-releases cron lands intraday (every 3h) reaches the feed the same day
+// instead of waiting for the next rotation. Everything else the ranking reads
+// is fixed for the day, so a rebuild folds fresh data in without a reshuffle
+// and mid-pagination tear stays negligible.
+// Restart-volatile by design: a fresh container rebuilds on first request.
 class FeedService(private val feedRepository: FeedRepository) {
 
     private val log = LoggerFactory.getLogger(FeedService::class.java)
@@ -170,7 +169,7 @@ class FeedService(private val feedRepository: FeedRepository) {
         dlVelocityEwma = dlVelocityEwma,
         stars = repo.stargazersCount.toLong(),
         downloads = repo.downloadCount,
-        daysSinceRelease = repo.releaseRecency?.toDouble(),
+        daysSinceRelease = daysSinceRelease.toDouble(),
         daysSinceShown = daysSinceShown,
         shownCount = shownCount,
     )

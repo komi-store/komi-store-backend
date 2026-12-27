@@ -11,13 +11,13 @@ import zed.rainxch.githubstore.topics.TopicCodeMapper
 import zed.rainxch.githubstore.util.formatRecency
 import java.sql.ResultSet
 import java.time.OffsetDateTime
+import java.time.ZoneOffset
 import java.time.temporal.ChronoUnit
 
 // Candidate-pool queries for the /v1/feed assembler. Each pool is a bounded
 // top-N slice of the curated `repos` table along one quality axis; the
-// FeedAssembler interleaves them with diversity windows. Queries run once
-// per (platform, epochDay) — FeedService caches the assembled result — so
-// none of this is on the per-request hot path.
+// FeedAssembler interleaves them with diversity windows. FeedService caches
+// the assembled result for 3h, so none of this is on the per-request hot path.
 class FeedRepository {
 
     suspend fun trendingPool(platform: String?, limit: Int = 100): List<RepoResponse> =
@@ -152,6 +152,7 @@ class FeedRepository {
                             repo = rs.toRepoResponse(),
                             starVelocityEwma = (rs.getObject("star_velocity_ewma") as? Number)?.toDouble(),
                             dlVelocityEwma = (rs.getObject("dl_velocity_ewma") as? Number)?.toDouble(),
+                            daysSinceRelease = rs.daysSinceRelease(todayEpochDay),
                             daysSinceShown = daysSinceShown,
                             shownCount = when {
                                 isShownToday -> shownBefore
@@ -375,6 +376,14 @@ class FeedRepository {
         results
     }
 
+    // Whole UTC days, so it stays the same all day. RepoResponse.releaseRecency
+    // counts back from this moment, and every rebuild would move the ranking.
+    private fun ResultSet.daysSinceRelease(todayEpochDay: Int): Int {
+        val released = getObject("latest_release_date", OffsetDateTime::class.java)
+        val releasedEpochDay = released.withOffsetSameInstant(ZoneOffset.UTC).toLocalDate().toEpochDay().toInt()
+        return (todayEpochDay - releasedEpochDay).coerceAtLeast(0)
+    }
+
     private fun ResultSet.toRepoResponse(): RepoResponse {
         // Not parsed from the string: Postgres writes "2026-12-10 19:16:23+00",
         // which OffsetDateTime.parse rejects.
@@ -435,6 +444,7 @@ data class EligibleRepo(
     val repo: RepoResponse,
     val starVelocityEwma: Double?,
     val dlVelocityEwma: Double?,
+    val daysSinceRelease: Int,
     val daysSinceShown: Int?,
     val shownCount: Double,
 )

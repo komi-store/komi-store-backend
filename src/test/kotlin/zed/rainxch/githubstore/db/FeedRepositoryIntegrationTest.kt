@@ -151,8 +151,8 @@ class FeedRepositoryIntegrationTest {
         runBlocking {
             feed.recordExposure("android", listOf(1L, 3L), today)
 
-            // The eligiblePool CASE masks last_shown == today, so today's own
-            // write does NOT feed today's ranking — intraday rebuilds stay stable.
+            // eligiblePool reads the state from before today's own write, so it
+            // does NOT feed today's ranking — intraday rebuilds stay stable.
             val sameDay = feed.eligiblePool("android", today).first { it.repo.id == 1L }
             assertEquals(null, sameDay.daysSinceShown, "today's exposure must be invisible to today's read")
             assertEquals(1, shownCountOf(1L, "android"), "first exposure should set shown_count = 1")
@@ -202,6 +202,11 @@ class FeedRepositoryIntegrationTest {
         val today = LocalDate.now(ZoneOffset.UTC).toEpochDay().toInt()
         val pool = runBlocking { FeedRepository().eligiblePool("android", today) }
         assertEquals(mapOf(1L to 2, 3L to 5), pool.associate { it.repo.id to it.repo.releaseRecency })
+        assertEquals(mapOf(1L to 2, 3L to 5), pool.associate { it.repo.id to it.daysSinceRelease })
+
+        // The rank uses the age on the feed's day, not at the moment of the build.
+        val tomorrow = runBlocking { FeedRepository().eligiblePool("android", today + 1) }
+        assertEquals(mapOf(1L to 3, 3L to 6), tomorrow.associate { it.repo.id to it.daysSinceRelease })
     }
 
     @Test

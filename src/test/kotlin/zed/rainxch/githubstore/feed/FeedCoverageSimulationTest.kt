@@ -20,9 +20,9 @@ import kotlin.test.assertTrue
  * The model freezes a static popularity+recency base per repo (the real
  * FeedRankScorer computes it; velocity is null = cold start, so momentum is 0
  * and the base drives ranking), then runs an N-day rotation picking the top-F by
- * `cooldown × base` each day, recording exposures exactly like the real
- * day-gated write. If a future change weakens the frequency term, the frequency
- * arm's coverage collapses toward the recency-only arm and this test fails.
+ * `cooldown × base` each day, recording every placed repo with a plain count. If
+ * a future change weakens the frequency term, the frequency arm's coverage
+ * collapses toward the recency-only arm and this test fails.
  */
 class FeedCoverageSimulationTest {
 

@@ -27,8 +27,9 @@ import kotlin.time.Duration.Companion.minutes
  * No advisory lock (unlike the DB-mutating workers): the work is idempotent cache
  * builds, and the exposure write's own `last_shown_epochday < today` guard is the
  * concurrency control — a second build the same day (this worker, a request, or
- * another replica) writes nothing. The 24h cycle plus that day-gate guarantees
- * "at least one build per platform per UTC day" regardless of when the loop fires.
+ * another replica) records only repos not yet recorded today. The 24h cycle plus
+ * that day-gate guarantees "at least one build per platform per UTC day"
+ * regardless of when the loop fires.
  *
  * A no-op for exposure when FEED_V2_RANKING is off: buildLegacy writes no
  * exposure, so the worker just warms the legacy daily cache (harmless).

@@ -14,7 +14,7 @@ class CooldownFactorTest {
     @Test
     fun `shown today and often sits near the floor`() {
         val f = CooldownFactor.factor(daysSinceShown = 0, shownCount = 20.0)
-        // recency≈0, frequency≈0.048 → factor = 0.5 + 0.5*(0.5*0 + 0.5*0.048) ≈ 0.512
+        // recency≈0, frequency≈0.048 → factor = 0.6 + 0.4*(0.5*0 + 0.5*0.048) ≈ 0.61
         assertTrue(f in CooldownFactor.floor..(CooldownFactor.floor + 0.05), "expected near floor, got $f")
     }
 

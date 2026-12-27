@@ -87,7 +87,7 @@ class VelocityAggregationWorker(
      * write never disagree — unlike a session-scoped `pg_try_advisory_lock`,
      * which Hikari leaks back into the pool on transaction exit (see
      * FdroidSeedWorker). Holding both the SELECT and the UPDATEs in one
-     * transaction is fine here: a once-daily pass over ~12k rows of
+     * transaction is fine here: a once-daily pass over ~50k rows of
      * repo_daily_snapshot, a table only the fetcher writes (once/day), so
      * contention is negligible.
      *
