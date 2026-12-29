@@ -31,7 +31,7 @@ internal class RepoRefreshCoordinator(
     // HttpClient against api.github.com. AppModule wires both to the
     // matching GitHubSearchClient methods.
     private val refreshUpstream: suspend (fullName: String, userToken: String?) -> GitHubSearchClient.RefreshResult,
-    private val persistFn: (GitHubSearchClient.RepoWithRelease) -> Unit,
+    private val persistFn: suspend (GitHubSearchClient.RepoWithRelease) -> Unit,
     private val cooldownSeconds: Long = 30L,
     private val budgetPerHour: Int = 1000,
 ) {

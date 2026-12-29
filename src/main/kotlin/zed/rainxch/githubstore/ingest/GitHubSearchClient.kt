@@ -2,6 +2,7 @@ package zed.rainxch.githubstore.ingest
 
 import io.ktor.client.*
 import io.ktor.client.call.*
+import io.ktor.client.engine.*
 import io.ktor.client.engine.cio.*
 import io.ktor.client.plugins.*
 import io.ktor.client.plugins.contentnegotiation.*
@@ -22,8 +23,11 @@ import kotlinx.coroutines.sync.withPermit
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
+import org.jetbrains.exposed.sql.SqlExpressionBuilder.eq
+import org.jetbrains.exposed.sql.deleteWhere
 import org.jetbrains.exposed.sql.transactions.TransactionManager
 import org.jetbrains.exposed.sql.transactions.transaction
+import org.jetbrains.exposed.sql.update
 import org.jetbrains.exposed.sql.upsert
 import org.slf4j.LoggerFactory
 import zed.rainxch.githubstore.db.PlatformReleasesColumn
@@ -54,6 +58,8 @@ import kotlin.time.TimeSource
 class GitHubSearchClient(
     private val meilisearchClient: zed.rainxch.githubstore.db.MeilisearchClient,
     private val windowsPackageFinder: WindowsPackages,
+    // Tests pass a MockEngine; production uses CIO.
+    private val engine: HttpClientEngine? = null,
 ) {
     private val log = LoggerFactory.getLogger(GitHubSearchClient::class.java)
 
@@ -118,7 +124,7 @@ class GitHubSearchClient(
     // via ExternalMatchService's constructor) avoid the engine unless they
     // exercise a code path that calls into the HTTP layer.
     private val client: HttpClient by lazy {
-        HttpClient(CIO) {
+        HttpClient(engine ?: CIO.create()) {
             install(ContentNegotiation) {
                 json(Json { ignoreUnknownKeys = true })
             }
@@ -489,7 +495,7 @@ class GitHubSearchClient(
 
     // Writes a single RepoWithRelease to Postgres + schedules Meili sync.
     // Exposed for RepoRefreshWorker so it doesn't duplicate upsert plumbing.
-    internal fun persist(refreshed: RepoWithRelease) {
+    internal suspend fun persist(refreshed: RepoWithRelease) {
         val stored = ingestToPostgres(listOf(refreshed))
         persistenceScope.launch {
             persistenceGate.withPermit {
@@ -559,12 +565,70 @@ class GitHubSearchClient(
     // Columns whose stored value can outlive an upsert.
     private class StoredValues(val searchScore: Double, val windowsPackage: WindowsPackage?)
 
+    // A row stored under a name that belongs to another repo now. `current` is
+    // the repo GitHub has under the row's id, null when that id is gone.
+    private class StaleRow(val id: Long, val storedName: String, val current: GitHubRepo?)
+
+    // Rows that hold the name of one of `repos` under another id. A row that is
+    // still alive needs its own current name, which can be taken as well, so
+    // this follows the names until one is free. Throws when GitHub gives no
+    // clear answer: nothing may be deleted on a guess.
+    private suspend fun findStaleRows(repos: List<RepoWithRelease>): List<StaleRow> {
+        val stale = linkedMapOf<Long, StaleRow>()
+        for (r in repos) {
+            var claimant = r.repo
+            while (true) {
+                val holderId = idStoredAs(claimant.fullName) ?: break
+                if (holderId == claimant.id || holderId in stale) break
+                val current = fetchRepoById(holderId)
+                // GitHub's search index can still list a deleted repo.
+                check(!current?.fullName.equals(claimant.fullName, ignoreCase = true)) {
+                    "${claimant.fullName} belongs to id $holderId on GitHub, not to ${claimant.id}"
+                }
+                stale[holderId] = StaleRow(holderId, claimant.fullName, current)
+                claimant = current ?: break
+            }
+        }
+        return stale.values.toList()
+    }
+
+    private fun idStoredAs(fullName: String): Long? = transaction {
+        Repos.select(Repos.id).where { Repos.fullName eq fullName }.firstOrNull()?.get(Repos.id)
+    }
+
+    // Null when GitHub has no public repo under this id. Never asks with a
+    // caller's token: it also sees that caller's private repos, whose names must
+    // not reach the catalogue.
+    private suspend fun fetchRepoById(id: Long): GitHubRepo? {
+        val response = githubGet("https://api.github.com/repositories/$id", userToken = null)
+        return when (response.status) {
+            HttpStatusCode.OK -> response.body<GitHubRepo>()
+            HttpStatusCode.NotFound -> null
+            else -> error("GitHub answered ${response.status.value} for repository id $id")
+        }
+    }
+
     // Returns what each repo's row holds now, by repo id, so syncToMeilisearch
     // can put the same values on its POST payload (without them, Meili's
     // full-doc replace wipes the worker's score).
-    private fun ingestToPostgres(repos: List<RepoWithRelease>): Map<Long, StoredValues> {
+    //
+    // full_name is unique, so rows that hold a name of `repos` under another id
+    // go first: a repo GitHub no longer has is deleted (nothing is carried over,
+    // a recreated name can belong to someone else), a renamed one gets its
+    // current name. The daily meili_sync.py brings that name to the search index.
+    private suspend fun ingestToPostgres(repos: List<RepoWithRelease>): Map<Long, StoredValues> {
+        val staleRows = findStaleRows(repos)
         val storedByRepoId = mutableMapOf<Long, StoredValues>()
         transaction {
+            for (row in staleRows) {
+                if (row.current == null) {
+                    Repos.deleteWhere { Repos.id eq row.id }
+                } else {
+                    // Repos can swap names, so every old name is freed before any
+                    // new one is written. No real full_name lacks a slash.
+                    Repos.update({ Repos.id eq row.id }) { it[fullName] = "renaming-${row.id}" }
+                }
+            }
             for (r in repos) {
                 val repo = r.repo
                 val platforms = r.platformFlags
@@ -620,6 +684,24 @@ class GitHubSearchClient(
                     it[indexedAt] = OffsetDateTime.now()
                 }
                 storedByRepoId[repo.id] = StoredValues(scoreToWrite.toDouble(), packageToWrite)
+            }
+            for (row in staleRows) {
+                val current = row.current ?: continue
+                Repos.update({ Repos.id eq row.id }) {
+                    it[fullName] = current.fullName
+                    it[owner] = current.owner.login
+                    it[name] = current.name
+                    it[ownerAvatarUrl] = current.owner.avatarUrl
+                    it[htmlUrl] = current.htmlUrl
+                }
+            }
+        }
+        for (row in staleRows) {
+            if (row.current == null) {
+                val purged = purgeMeiliDoc(row.id)
+                log.info("Removed {} id={}: gone from GitHub (meiliPurged={})", row.storedName, row.id, purged)
+            } else {
+                log.info("Renamed {} id={} to {}", row.storedName, row.id, row.current.fullName)
             }
         }
         return storedByRepoId
