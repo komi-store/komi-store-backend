@@ -102,6 +102,8 @@ class VelocityAggregationWorker(
             log.info("VelocityAggregation skipped: advisory lock held by another instance")
             return false
         }
+        // Another instance may have finished since tryRunCycle looked.
+        if (!isDue(conn)) return false
         val inputs = readInputs(conn)
         if (inputs.isEmpty()) {
             log.info("VelocityAggregation: daily_stars updated for {} repos; no snapshot >={}d old yet for velocity — skipping EWMA", dailyStarsWritten, windowDays)

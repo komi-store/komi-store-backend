@@ -9,7 +9,6 @@ import io.ktor.server.application.install
 import io.ktor.server.plugins.contentnegotiation.ContentNegotiation
 import io.ktor.server.routing.routing
 import io.ktor.server.testing.testApplication
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
@@ -518,7 +517,7 @@ class FeedRepositoryIntegrationTest {
             other.autoCommit = false
             other.createStatement().use { it.execute("UPDATE repos SET stars = 131 WHERE id = 1") }
             runBlocking {
-                val run = async(Dispatchers.IO) { VelocityAggregationWorker().runOnce() }
+                val run = async { VelocityAggregationWorker().runOnce() }
                 withTimeout(20_000) { while (!isBlockedOnALock()) delay(50) }
                 other.commit()
                 assertEquals(true, run.await())
@@ -541,7 +540,7 @@ class FeedRepositoryIntegrationTest {
             other.autoCommit = false
             other.createStatement().use { it.execute("UPDATE repos SET stars = 1 WHERE id = 10500") }
             runBlocking {
-                val run = async(Dispatchers.IO) { VelocityAggregationWorker().runOnce() }
+                val run = async { VelocityAggregationWorker().runOnce() }
                 withTimeout(20_000) { while (!isBlockedOnALock()) delay(50) }
                 val free = countRows("SELECT id FROM repos WHERE id > 10000 FOR UPDATE SKIP LOCKED")
                 other.commit()
