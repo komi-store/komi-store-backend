@@ -1,5 +1,6 @@
 package zed.rainxch.githubstore.feed
 
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import org.slf4j.LoggerFactory
@@ -36,11 +37,22 @@ class FeedCandidateService(private val feedRepository: FeedRepository) {
         cache[key]?.let { if (!it.isStale()) return it }
 
         return buildLock.withLock {
-            cache[key]?.let { if (!it.isStale()) return it }
-            build(platform, windowsPackages, day).also { built ->
-                cache[key] = built
-                cache.keys.removeIf { !it.endsWith(":$day") }
+            val kept = cache[key]
+            if (kept != null && !kept.isStale()) return kept
+            val built = try {
+                build(platform, windowsPackages, day)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                // Three-hour-old scores beat an error. The callers waiting for the
+                // lock get them at once, and the next try comes in a few minutes.
+                if (kept == null) throw e
+                log.warn("Feed candidates kept: rebuild failed for {}: {}", key, e.toString())
+                kept.copy(builtAtMs = System.currentTimeMillis() - REFRESH_INTERVAL_MS + RETRY_INTERVAL_MS)
             }
+            cache[key] = built
+            cache.keys.removeIf { !it.endsWith(":$day") }
+            built
         }
     }
 
@@ -71,23 +83,28 @@ class FeedCandidateService(private val feedRepository: FeedRepository) {
 
     // Only what a card shows and the ranking reads. The rest would nearly double
     // the download, and Details loads the full repo anyway.
-    private fun RepoResponse.forCard(platform: String?) = copy(
-        description = description?.take(MAX_DESCRIPTION),
-        defaultBranch = null,
-        openIssuesCount = 0,
-        licenseSpdxId = null,
-        licenseName = null,
-        license = null,
-        releasesUrl = null,
-        updatedAt = null,
-        createdAt = null,
-        pushedAt = null,
-        releaseRecency = null,
-        releaseRecencyText = null,
-        trendingScore = null,
-        popularityScore = null,
-        platformReleases = platformReleases?.filterKeys { it == platform }?.takeIf { it.isNotEmpty() },
-    )
+    private fun RepoResponse.forCard(platform: String?): RepoResponse {
+        val own = platformReleases?.get(platform)
+        return copy(
+            description = description?.take(MAX_DESCRIPTION),
+            latestReleaseDate = own?.publishedAt ?: latestReleaseDate,
+            latestReleaseTag = own?.tag ?: latestReleaseTag,
+            platformReleases = null,
+            defaultBranch = null,
+            openIssuesCount = 0,
+            licenseSpdxId = null,
+            licenseName = null,
+            license = null,
+            releasesUrl = null,
+            updatedAt = null,
+            createdAt = null,
+            pushedAt = null,
+            releaseRecency = null,
+            releaseRecencyText = null,
+            trendingScore = null,
+            popularityScore = null,
+        )
+    }
 
     private fun Double.rounded() = Math.round(this * 1_000) / 1_000.0
 
@@ -96,6 +113,7 @@ class FeedCandidateService(private val feedRepository: FeedRepository) {
     private companion object {
         // Same as FeedService: the new-releases job lands every 3 hours.
         const val REFRESH_INTERVAL_MS = 3 * 60 * 60 * 1000L
+        const val RETRY_INTERVAL_MS = 5 * 60 * 1000L
 
         // Cards show a few lines. The longest description in the catalogue has 54,926 characters.
         const val MAX_DESCRIPTION = 300

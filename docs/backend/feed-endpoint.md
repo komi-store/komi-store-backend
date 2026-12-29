@@ -103,8 +103,8 @@ the feed is just shorter and `hasMore` goes false earlier.
 
 `/v1/feed` is one list for everybody, so it cannot know that a reader uses a
 podcast player and a password manager. The app can. These two endpoints give it
-the raw material, and it ranks For You by itself. What a person has, stars, opens
-or hides never leaves the device.
+the raw material, and it ranks For You by itself. The feed tells the server nothing
+about what a person has, stars, opens or hides.
 
 ```
 GET /v1/feed/candidates?platform={android|windows|macos|linux}
@@ -136,17 +136,18 @@ scores:
   against the totals. 0 below 100 stars or 3 stars a day.
 - `fresh`: quality that fades within days of the platform's own release.
 
-`repo` has only what a card shows. Nulls and default values are left out, and the
-description is cut at 300 characters. About 200 KB gzipped.
+`repo` has only what a card shows. Nulls and default values are left out, the
+description is cut at 300 characters, and `latestReleaseDate` and
+`latestReleaseTag` are the platform's own. About 270 KB gzipped.
 
 **Topics**: every good app, minus topics that only one app uses (they match nothing)
-or more than 8% of apps use (they say nothing). About 120 KB gzipped for Android. The
+or more than 8% of apps use (they say nothing). About 120 KB gzipped for Android and 220 KB for Windows. The
 app reads it to describe the apps a person already has, whose topics it doesn't
 store. It is one big list on purpose: a request for a few ids would tell us which
 apps someone has.
 
 Built on first request per `(platform, windows_packages, day)`, rebuilt after 3
-hours. The build reads the whole good set, 0.2 to 4 seconds depending on the cache,
+hours. If a rebuild fails, the day's last lists stay. The build reads the whole good set, 0.2 to 4 seconds depending on the cache,
 and the CDN keeps nearly all requests away from it.
 
 ## Privacy stance

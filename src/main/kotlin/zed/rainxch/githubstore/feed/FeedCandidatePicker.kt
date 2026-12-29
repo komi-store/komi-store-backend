@@ -52,6 +52,8 @@ object FeedCandidatePicker {
             .filterValues { it.isNotEmpty() }
     }
 
+    // Not SearchScore: there a release fades in 90 days and only a million stars
+    // count fully, which pushes good small apps down. Here they should get a turn.
     internal fun score(app: CandidateSignals): ScoredCandidate {
         val stars = min(1.0, ln1p(app.stars.toDouble()) / ln1p(FULL_STARS))
         val downloads = min(1.0, ln1p(app.downloads.toDouble()) / ln1p(FULL_DOWNLOADS))

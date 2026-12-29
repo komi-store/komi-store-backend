@@ -355,6 +355,9 @@ class FeedRepositoryIntegrationTest {
         assertEquals(setOf(2L, 306L, 201L, 203L), candidates("windows", windowsPackages = true).keys)
         assertTrue(201L !in candidates(null).keys && 203L in candidates(null).keys)
 
+        execute("UPDATE repos SET windows_package = replace(windows_package, 'null', '\"2020-01-01T00:00:00Z\"') WHERE id = 201")
+        assertTrue(candidates("windows", windowsPackages = true).getValue(201).daysSinceRelease > 2_000, "the old ZIP counted as fresh")
+
         assertEquals(setOf(1L, 306L), runBlocking { feed.reposByIds(listOf(1, 306, 999)) }.map { it.id }.toSet())
     }
 
@@ -380,7 +383,7 @@ class FeedRepositoryIntegrationTest {
         val windows = client.get("/feed/candidates?platform=windows&windows_packages=true").bodyAsText()
         val zipped = json.decodeFromString<FeedCandidatesResponse>(windows).items.first { it.repo.id == 201L }.repo
         assertTrue(zipped.hasInstallersWindows)
-        assertEquals("v1", zipped.platformReleases?.get("windows")?.tag)
+        assertEquals("v1", zipped.latestReleaseTag)
 
         assertEquals(HttpStatusCode.OK, client.get("/feed/topics?platform=android").status)
         assertEquals(HttpStatusCode.BadRequest, client.get("/feed/candidates?platform=ios").status)

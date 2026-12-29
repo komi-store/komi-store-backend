@@ -172,7 +172,7 @@ class FeedRepository {
             append(
                 """
                 SELECT r.id, r.stars, r.download_count, r.description, r.topics,
-                       r.latest_release_date, r.platform_releases,
+                       r.latest_release_date, r.platform_releases, r.windows_package,
                        s.star_velocity_ewma, s.dl_velocity_ewma
                 FROM repos r
                 $LATEST_VELOCITY
@@ -443,9 +443,9 @@ class FeedRepository {
     // Cards show the date of the platform's own release, so an old Android build
     // must not count as fresh because a Windows one came out yesterday.
     private fun ResultSet.daysSincePlatformRelease(platform: String?, todayEpochDay: Int): Int {
-        val released = PlatformReleasesColumn.decode(getString("platform_releases"))
-            ?.get(platform)
-            ?.publishedAt
+        val published = PlatformReleasesColumn.decode(getString("platform_releases"))?.get(platform)?.publishedAt
+            ?: WindowsPackageColumn.decode(getString("windows_package"))?.publishedAt?.takeIf { platform == "windows" }
+        val released = published
             ?.let { runCatching { OffsetDateTime.parse(it) }.getOrNull() }
             ?: return daysSinceRelease(todayEpochDay)
         val releasedEpochDay = released.withOffsetSameInstant(ZoneOffset.UTC).toLocalDate().toEpochDay().toInt()
