@@ -157,7 +157,11 @@ services:
   # caps not reservations so the kernel handles it unless every container
   # peaks simultaneously — operator should reduce free-tier app to 1.5g if
   # OOM-kill events start showing up.
+  #
+  # Switched off for now: the profile keeps "docker compose up" from building or
+  # starting it. To bring it back, remove the "profiles" line.
   paid-app:
+    profiles: [paid]
     build: ../komi-paid-backend
     restart: unless-stopped
     mem_limit: 1.5g
