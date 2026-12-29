@@ -368,15 +368,17 @@ class FeedRepositoryIntegrationTest {
             }
         }
 
+        // Fields without a value are left out, so the reader has to accept that, as the app does.
+        val json = Json { explicitNulls = false }
         val android = client.get("/feed/candidates?platform=android")
         assertEquals("public, max-age=900, s-maxage=3600", android.headers[HttpHeaders.CacheControl])
-        val items = Json.decodeFromString<FeedCandidatesResponse>(android.bodyAsText()).items
+        val items = json.decodeFromString<FeedCandidatesResponse>(android.bodyAsText()).items
         assertEquals(setOf(1L, 3L), items.map { it.repo.id }.toSet())
         assertEquals(listOf("privacy", "android"), items.first { it.repo.id == 1L }.repo.topics)
         assertTrue("null" !in android.bodyAsText() && "updatedAt" !in android.bodyAsText(), android.bodyAsText())
 
         val windows = client.get("/feed/candidates?platform=windows&windows_packages=true").bodyAsText()
-        val zipped = Json.decodeFromString<FeedCandidatesResponse>(windows).items.first { it.repo.id == 201L }.repo
+        val zipped = json.decodeFromString<FeedCandidatesResponse>(windows).items.first { it.repo.id == 201L }.repo
         assertTrue(zipped.hasInstallersWindows)
         assertEquals("v1", zipped.platformReleases?.get("windows")?.tag)
 
