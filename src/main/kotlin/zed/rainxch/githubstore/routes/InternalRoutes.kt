@@ -6,6 +6,7 @@ import io.ktor.server.request.*
 import io.ktor.server.response.*
 import io.ktor.server.routing.*
 import zed.rainxch.githubstore.respondNotFound
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -15,9 +16,11 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.serialization.Serializable
 import org.jetbrains.exposed.sql.SqlExpressionBuilder.eq
+import org.jetbrains.exposed.sql.SqlExpressionBuilder.greater
 import org.jetbrains.exposed.sql.SqlExpressionBuilder.isNotNull
 import org.jetbrains.exposed.sql.SqlExpressionBuilder.isNull
 import java.time.OffsetDateTime
+import org.jetbrains.exposed.sql.and
 import org.jetbrains.exposed.sql.or
 import org.jetbrains.exposed.sql.selectAll
 import org.jetbrains.exposed.sql.transactions.TransactionManager
@@ -254,6 +257,7 @@ fun Route.internalRoutes(
         // here. `clearInstallersOnNoRelease=true` also zeroes the flags for rows
         // whose stable release has since vanished (NoUsableRelease/Gone/Archived),
         // which the metadata-only fallback paths would otherwise leave stale.
+        // `after` continues an interrupted run behind the last id it logged.
         // Shares the backfillRunning gate + quiet-window pacing with the others.
         post("/backfill-platforms") {
             if (!authorized(call, adminToken)) {
@@ -263,6 +267,10 @@ fun Route.internalRoutes(
                 ?.toIntOrNull()
                 ?.coerceIn(1, 100_000)
                 ?: 100_000
+            val after = call.request.queryParameters["after"]?.let {
+                it.toLongOrNull()
+                    ?: return@post call.respond(HttpStatusCode.BadRequest, ApiError("invalid_after"))
+            }
             if (!backfillRunning.compareAndSet(false, true)) {
                 call.response.header(HttpHeaders.RetryAfter, "60")
                 return@post call.respond(
@@ -274,19 +282,7 @@ fun Route.internalRoutes(
             // error here strands backfillRunning=true and every later backfill
             // 409s until the process restarts.
             val candidates = try {
-                transaction {
-                    Repos.selectAll()
-                        .where {
-                            (Repos.hasInstallersAndroid eq true) or
-                                (Repos.hasInstallersWindows eq true) or
-                                (Repos.hasInstallersMacos eq true) or
-                                (Repos.hasInstallersLinux eq true) or
-                                Repos.windowsPackage.isNotNull()
-                        }
-                        .orderBy(Repos.id)
-                        .limit(limit)
-                        .map { it[Repos.id] to it[Repos.fullName] }
-                }
+                platformCandidates(after, limit)
             } catch (e: Exception) {
                 backfillRunning.set(false)
                 throw e
@@ -402,13 +398,31 @@ private fun authorized(call: io.ktor.server.application.ApplicationCall, adminTo
     return principal != null
 }
 
+// Repos the platform re-index looks at, in id order. Ids are GitHub's, all positive.
+internal fun platformCandidates(after: Long?, limit: Int): List<Pair<Long, String>> = transaction {
+    Repos.selectAll()
+        .where {
+            (Repos.id greater (after ?: 0L)) and (
+                (Repos.hasInstallersAndroid eq true) or
+                    (Repos.hasInstallersWindows eq true) or
+                    (Repos.hasInstallersMacos eq true) or
+                    (Repos.hasInstallersLinux eq true) or
+                    Repos.windowsPackage.isNotNull()
+                )
+        }
+        .orderBy(Repos.id)
+        .limit(limit)
+        .map { it[Repos.id] to it[Repos.fullName] }
+}
+
 // One-shot backfill loop. Re-uses GitHubSearchClient.refreshRepo + persist
 // (the same path RepoRefreshWorker runs nightly), but drops the curated-row
 // exclusion so we hit the catalog rows the worker leaves alone. Pacing
 // mirrors REPO_REFRESH_PACE_MS so an operator who tuned the worker also
 // tunes this. Quiet window respected -- the rotation pool belongs to the
-// daily fetcher between 1-4 UTC.
-private suspend fun runBackfill(
+// daily fetcher between 1-4 UTC. A repo that fails is skipped; returns the
+// names of those.
+internal suspend fun runBackfill(
     searchClient: GitHubSearchClient,
     candidates: List<Pair<Long, String>>,
     // When true (the /backfill-platforms re-index), rows whose stable release
@@ -416,57 +430,72 @@ private suspend fun runBackfill(
     // already overwrites them via persist, but the metadata-only / pushed-at
     // fallback paths leave them stale, which would defeat the re-index.
     clearInstallersOnNoRelease: Boolean = false,
-) {
+    isQuietWindow: () -> Boolean = searchClient::isQuietWindowNow,
+): List<String> {
     val pacePerRepoMs: Long = (System.getenv("REPO_REFRESH_PACE_MS")?.toLongOrNull() ?: 500L)
         .coerceAtLeast(0L)
     var ok = 0
     var metadataOnly = 0
     var gone = 0
     var archived = 0
-    var failed = 0
-    for ((_, fullName) in candidates) {
+    val failed = mutableListOf<String>()
+    for ((index, candidate) in candidates.withIndex()) {
+        val (id, fullName) = candidate
         // Quiet-window guard: pause the loop, don't burn the candidate.
         // The daily fetcher's pool stays free; we resume after the window.
-        while (searchClient.isQuietWindowNow()) {
+        while (isQuietWindow()) {
             delay(60_000)
         }
-        when (val result = searchClient.refreshRepo(fullName)) {
-            is GitHubSearchClient.RefreshResult.Ok -> {
-                searchClient.persist(result.repo)
-                ok++
+        try {
+            when (val result = searchClient.refreshRepo(fullName)) {
+                is GitHubSearchClient.RefreshResult.Ok -> {
+                    searchClient.persist(result.repo)
+                    ok++
+                }
+                is GitHubSearchClient.RefreshResult.NoUsableRelease -> {
+                    // Repo metadata fetched fine but has no installable release.
+                    // The full persist path requires release info, so update the
+                    // drift-prone metadata columns directly. Otherwise these rows
+                    // would stay at default open_issues=0 / NULL license forever
+                    // and re-appear in every subsequent backfill query -- the
+                    // exact failure mode that prompted this fix.
+                    upsertMetadataOnly(result.repo)
+                    if (clearInstallersOnNoRelease) clearInstallerFlags(result.repo.fullName)
+                    metadataOnly++
+                }
+                GitHubSearchClient.RefreshResult.Gone -> {
+                    // Repo deleted on GitHub — stamp with existing data so it
+                    // doesn't reappear in pushed_at_gh IS NULL queries forever.
+                    markPushedAtFallback(fullName)
+                    if (clearInstallersOnNoRelease) clearInstallerFlags(fullName)
+                    gone++
+                }
+                GitHubSearchClient.RefreshResult.Archived -> {
+                    // Repo archived — same stamping rationale as Gone.
+                    markPushedAtFallback(fullName)
+                    if (clearInstallersOnNoRelease) clearInstallerFlags(fullName)
+                    archived++
+                }
+                GitHubSearchClient.RefreshResult.TransientFailure -> failed += fullName
             }
-            is GitHubSearchClient.RefreshResult.NoUsableRelease -> {
-                // Repo metadata fetched fine but has no installable release.
-                // The full persist path requires release info, so update the
-                // drift-prone metadata columns directly. Otherwise these rows
-                // would stay at default open_issues=0 / NULL license forever
-                // and re-appear in every subsequent backfill query -- the
-                // exact failure mode that prompted this fix.
-                upsertMetadataOnly(result.repo)
-                if (clearInstallersOnNoRelease) clearInstallerFlags(result.repo.fullName)
-                metadataOnly++
-            }
-            GitHubSearchClient.RefreshResult.Gone -> {
-                // Repo deleted on GitHub — stamp with existing data so it
-                // doesn't reappear in pushed_at_gh IS NULL queries forever.
-                markPushedAtFallback(fullName)
-                if (clearInstallersOnNoRelease) clearInstallerFlags(fullName)
-                gone++
-            }
-            GitHubSearchClient.RefreshResult.Archived -> {
-                // Repo archived — same stamping rationale as Gone.
-                markPushedAtFallback(fullName)
-                if (clearInstallersOnNoRelease) clearInstallerFlags(fullName)
-                archived++
-            }
-            GitHubSearchClient.RefreshResult.TransientFailure -> failed++
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            internalLog.warn("Backfill failed for {} id={}: {}", fullName, id, e.toString())
+            failed += fullName
+        }
+        // The container's log rotates within about a day, so one line at the end
+        // is not enough to follow a run or to know where to continue it.
+        if ((index + 1) % 500 == 0) {
+            internalLog.info("Backfill at {} of {}: last id={} failed={}", index + 1, candidates.size, id, failed.size)
         }
         delay(pacePerRepoMs)
     }
     internalLog.info(
-        "Backfill done: ok={} metadata-only={} gone={} archived={} transient-fail={} (of {})",
-        ok, metadataOnly, gone, archived, failed, candidates.size,
+        "Backfill done: ok={} metadata-only={} gone={} archived={} failed={} (of {}) {}",
+        ok, metadataOnly, gone, archived, failed.size, candidates.size, failed,
     )
+    return failed
 }
 
 // Metadata-only UPDATE for repos without an installable release. Touches
