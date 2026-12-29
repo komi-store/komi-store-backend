@@ -1,22 +1,36 @@
 package zed.rainxch.githubstore.db
 
-import kotlinx.coroutines.Dispatchers
+import io.ktor.client.request.get
+import io.ktor.client.statement.bodyAsText
+import io.ktor.http.HttpHeaders
+import io.ktor.http.HttpStatusCode
+import io.ktor.serialization.kotlinx.json.json
+import io.ktor.server.application.install
+import io.ktor.server.plugins.contentnegotiation.ContentNegotiation
+import io.ktor.server.routing.routing
+import io.ktor.server.testing.testApplication
 import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
+import kotlinx.serialization.json.Json
 import org.jetbrains.exposed.sql.Database
 import org.jetbrains.exposed.sql.transactions.TransactionManager
 import org.jetbrains.exposed.sql.transactions.transaction
 import org.junit.Assume.assumeTrue
 import org.testcontainers.DockerClientFactory
 import org.testcontainers.containers.PostgreSQLContainer
+import zed.rainxch.githubstore.feed.FeedCandidateService
 import zed.rainxch.githubstore.ingest.GitHubOwner
 import zed.rainxch.githubstore.ingest.GitHubRelease
 import zed.rainxch.githubstore.ingest.GitHubRepo
 import zed.rainxch.githubstore.ingest.GitHubSearchClient
 import zed.rainxch.githubstore.ingest.VelocityAggregationWorker
+import zed.rainxch.githubstore.model.FeedCandidatesResponse
 import zed.rainxch.githubstore.ranking.CooldownFactor
+import zed.rainxch.githubstore.reviews.InMemoryReviewStore
+import zed.rainxch.githubstore.reviews.RepoRatings
+import zed.rainxch.githubstore.routes.feedCandidateRoutes
 import zed.rainxch.githubstore.windows.PackageVerdict
 import zed.rainxch.githubstore.windows.PostgresWindowsPackageStore
 import zed.rainxch.githubstore.windows.WindowsPackageFile
@@ -308,6 +322,74 @@ class FeedRepositoryIntegrationTest {
     }
 
     @Test
+    fun `candidates are good apps for the platform, scored by its own release`() {
+        seedWindowsPackages()
+        execute(
+            """
+            INSERT INTO repos (id, full_name, owner, name, description, html_url, stars, forks, download_count,
+                latest_release_date, topics, has_installers_android, has_installers_windows, platform_releases)
+            SELECT id, 'q/' || id, 'q', 'q' || id, description, 'https://github.com/q/' || id, stars, 1, downloads,
+                NOW(), ARRAY['x'], true, true, '{"android": {"tag": "v1", "publishedAt": "2020-01-01T00:00:00Z"}}'
+            FROM (VALUES
+                (301, 'few stars', 49, 5000),
+                (302, 'few downloads', 400, 99),
+                (303, NULL, 400, 5000),
+                (304, 'nobody downloads it', 20000, 300),
+                (305, 'an nsfw gallery', 400, 5000),
+                (306, 'a good one', 400, 5000)
+            ) AS v (id, description, stars, downloads)
+            """.trimIndent()
+        )
+        val feed = FeedRepository()
+        val today = LocalDate.now(ZoneOffset.UTC).toEpochDay().toInt()
+        fun candidates(platform: String?, windowsPackages: Boolean = false) = runBlocking {
+            feed.candidateSignals(platform, today, windowsPackages).associateBy { it.id }
+        }
+
+        assertEquals(setOf(1L, 3L, 306L), candidates("android").keys)
+        assertTrue(candidates("android").getValue(306).daysSinceRelease > 2_000, "the old Android build counted as fresh")
+        assertEquals(0, candidates("windows").getValue(306).daysSinceRelease)
+
+        assertEquals(setOf(2L, 306L), candidates("windows").keys)
+        assertEquals(setOf(2L, 306L, 201L, 203L), candidates("windows", windowsPackages = true).keys)
+        assertTrue(201L !in candidates(null).keys && 203L in candidates(null).keys)
+
+        execute("UPDATE repos SET windows_package = replace(windows_package, 'null', '\"2020-01-01T00:00:00Z\"') WHERE id = 201")
+        assertTrue(candidates("windows", windowsPackages = true).getValue(201).daysSinceRelease > 2_000, "the old ZIP counted as fresh")
+
+        assertEquals(setOf(1L, 306L), runBlocking { feed.reposByIds(listOf(1, 306, 999)) }.map { it.id }.toSet())
+    }
+
+    @Test
+    fun `the candidate routes send only what the app needs`() = testApplication {
+        seedWindowsPackages()
+        application {
+            install(ContentNegotiation) { json(Json { encodeDefaults = true }) }
+            routing {
+                feedCandidateRoutes(FeedCandidateService(FeedRepository()), RepoRatings(InMemoryReviewStore(), enabled = false))
+            }
+        }
+
+        // Fields without a value are left out, so the reader has to accept that, as the app does.
+        val json = Json { explicitNulls = false }
+        val android = client.get("/feed/candidates?platform=android")
+        assertEquals("public, max-age=900, s-maxage=3600", android.headers[HttpHeaders.CacheControl])
+        val items = json.decodeFromString<FeedCandidatesResponse>(android.bodyAsText()).items
+        assertEquals(setOf(1L, 3L), items.map { it.repo.id }.toSet())
+        assertEquals(listOf("privacy", "android"), items.first { it.repo.id == 1L }.repo.topics)
+        assertTrue("null" !in android.bodyAsText() && "updatedAt" !in android.bodyAsText(), android.bodyAsText())
+
+        val windows = client.get("/feed/candidates?platform=windows&windows_packages=true").bodyAsText()
+        val zipped = json.decodeFromString<FeedCandidatesResponse>(windows).items.first { it.repo.id == 201L }.repo
+        assertTrue(zipped.hasInstallersWindows)
+        assertEquals("v1", zipped.latestReleaseTag)
+
+        assertEquals(HttpStatusCode.OK, client.get("/feed/topics?platform=android").status)
+        assertEquals(HttpStatusCode.BadRequest, client.get("/feed/candidates?platform=ios").status)
+        assertEquals(HttpStatusCode.BadRequest, client.get("/feed/topics?platform=ios").status)
+    }
+
+    @Test
     fun `search and categories return packages only to callers that ask`() {
         seedWindowsPackages()
         fun found(windowsPackages: Boolean) = runBlocking {
@@ -435,7 +517,7 @@ class FeedRepositoryIntegrationTest {
             other.autoCommit = false
             other.createStatement().use { it.execute("UPDATE repos SET stars = 131 WHERE id = 1") }
             runBlocking {
-                val run = async(Dispatchers.IO) { VelocityAggregationWorker().runOnce() }
+                val run = async { VelocityAggregationWorker().runOnce() }
                 withTimeout(20_000) { while (!isBlockedOnALock()) delay(50) }
                 other.commit()
                 assertEquals(true, run.await())
@@ -445,6 +527,81 @@ class FeedRepositoryIntegrationTest {
         val repo = runBlocking { FeedRepository().eligiblePool("android", todayEpochDay) }.first { it.repo.id == 1L }.repo
         assertEquals(30, repo.dailyStars)
         assertEquals(131, repo.stargazersCount)
+    }
+
+    // Requests that refresh a repo wait for its row, so the job may only hold a
+    // few at a time. This connection stops it at the last repo to look.
+    @Test
+    fun `velocity frees the repos it is done with while it still runs`() {
+        val today = "(NOW() AT TIME ZONE 'UTC')::date"
+        seedSnapshots(repos = 500)
+        val postgres = container!!
+        DriverManager.getConnection(postgres.jdbcUrl, postgres.username, postgres.password).use { other ->
+            other.autoCommit = false
+            other.createStatement().use { it.execute("UPDATE repos SET stars = 1 WHERE id = 10500") }
+            runBlocking {
+                val run = async { VelocityAggregationWorker().runOnce() }
+                withTimeout(20_000) { while (!isBlockedOnALock()) delay(50) }
+                val free = countRows("SELECT id FROM repos WHERE id > 10000 FOR UPDATE SKIP LOCKED")
+                other.commit()
+                assertEquals(true, run.await())
+                assertTrue(free >= 300, "only $free of 500 repos were free")
+            }
+        }
+        assertEquals(500, countRows("SELECT id FROM repos WHERE id > 10000 AND daily_stars = 5"))
+        assertEquals(500, countRows("SELECT 1 FROM repo_daily_snapshot WHERE snapshot_date = $today AND star_velocity_ewma > 0"))
+    }
+
+    // With the statistics of days ago the planner expects one row for today, and
+    // the job needs minutes instead of seconds.
+    @Test
+    fun `velocity tells the planner about the day's snapshot`() {
+        execute("ALTER TABLE repo_daily_snapshot SET (autovacuum_enabled = off)")
+        seedSnapshots(repos = 500)
+
+        assertEquals(true, runBlocking { VelocityAggregationWorker().runOnce() })
+
+        val plan = "EXPLAIN SELECT * FROM repo_daily_snapshot WHERE snapshot_date = (NOW() AT TIME ZONE 'UTC')::date"
+        val expectedRows = transaction {
+            val conn = TransactionManager.current().connection.connection as Connection
+            conn.createStatement().use { st ->
+                st.executeQuery(plan).use { rs ->
+                    rs.next()
+                    Regex("rows=(\\d+)").find(rs.getString(1))!!.groupValues[1].toInt()
+                }
+            }
+        }
+        assertTrue(expectedRows in 250..1_000, "the planner expects $expectedRows rows for today")
+    }
+
+    // Eight days of snapshots for repos that gain 5 stars a day. The planner's statistics
+    // stop at yesterday, as they do in production when the job starts.
+    private fun seedSnapshots(repos: Int) {
+        val today = "(NOW() AT TIME ZONE 'UTC')::date"
+        execute(
+            "INSERT INTO repos (id, full_name, owner, name, html_url) " +
+                "SELECT 10000 + i, 'o/r' || i, 'o', 'r' || i, 'https://github.com/o/r' || i FROM generate_series(1, $repos) i"
+        )
+        val snapshots = { days: String ->
+            "INSERT INTO repo_daily_snapshot (repo_id, snapshot_date, stars, download_count) " +
+                "SELECT 10000 + i, $today - d, 100 - 5 * d, 0 FROM generate_series(1, $repos) i, generate_series($days) d"
+        }
+        execute(snapshots("1, 7"))
+        execute("ANALYZE repo_daily_snapshot")
+        execute(snapshots("0, 0"))
+    }
+
+    private fun countRows(sql: String): Int {
+        val postgres = container!!
+        return DriverManager.getConnection(postgres.jdbcUrl, postgres.username, postgres.password).use { conn ->
+            conn.createStatement().use { st ->
+                st.executeQuery(sql).use { rs ->
+                    var rows = 0
+                    while (rs.next()) rows++
+                    rows
+                }
+            }
+        }
     }
 
     private fun isBlockedOnALock(): Boolean {

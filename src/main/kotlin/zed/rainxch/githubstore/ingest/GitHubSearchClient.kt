@@ -40,6 +40,7 @@ import zed.rainxch.githubstore.model.WindowsPackage
 import zed.rainxch.githubstore.model.forCaller
 import zed.rainxch.githubstore.ranking.SearchScore
 import zed.rainxch.githubstore.topics.TopicCodeMapper
+import zed.rainxch.githubstore.util.BlockedTerms
 import zed.rainxch.githubstore.util.FeatureFlags
 import zed.rainxch.githubstore.util.formatRecency
 import zed.rainxch.githubstore.util.queryHash
@@ -202,31 +203,6 @@ class GitHubSearchClient(
     // pool capacity for warm Meili-served traffic.
     private val coldQueryGate = Semaphore(permits = 8)
 
-    // NSFW blocklist — mirrors the Python fetcher's BLOCKED_TOPICS.
-    // Applied to query, topics, and description of GitHub search results.
-    private val blockedTerms = setOf(
-        "nsfw", "porn", "pornography", "hentai", "e-hentai", "ehentai",
-        "adult", "adult-content", "xxx", "erotic", "erotica", "sex",
-        "nude", "nudes", "nudity", "lewd", "r18", "r-18",
-        "rule34", "rule-34", "booru", "gelbooru", "danbooru",
-        "nhentai", "hanime", "ecchi", "yaoi", "yuri", "doujin", "doujinshi",
-        "onlyfans", "fansly", "chaturbate", "xvideos", "pornhub",
-        "xhamster", "xnxx", "redtube", "cam-girl", "camgirl",
-        "fetish", "bdsm", "harem", "waifu", "18+",
-    )
-
-    private fun queryIsBlocked(query: String): Boolean {
-        val lower = query.lowercase()
-        return blockedTerms.any { term -> lower.contains(term) }
-    }
-
-    private fun repoIsBlocked(repo: GitHubRepo): Boolean {
-        val topicsLower = repo.topics.map { it.lowercase() }.toSet()
-        if (topicsLower.any { it in blockedTerms }) return true
-        val desc = (repo.description ?: "").lowercase()
-        return blockedTerms.any { term -> desc.contains(term) }
-    }
-
     /**
      * Search GitHub for repos matching the query, check for installer releases,
      * ingest into Postgres + Meilisearch, and return the results.
@@ -257,7 +233,7 @@ class GitHubSearchClient(
         userToken: String? = null,
         windowsPackages: Boolean = false,
     ): SearchOutcome {
-        if (queryIsBlocked(query)) return SearchOutcome.NoMatches
+        if (BlockedTerms.isInText(query)) return SearchOutcome.NoMatches
         if (FeatureFlags.disableLiveGitHubPassthrough) {
             log.info("Live GitHub passthrough disabled; skipping query={}", queryHash(query))
             return SearchOutcome.NoMatches
@@ -310,7 +286,7 @@ class GitHubSearchClient(
         windowsPackages: Boolean = false,
     ): ExploreResult {
         try {
-            if (queryIsBlocked(query)) return ExploreResult(emptyList(), hasMore = false)
+            if (BlockedTerms.isInText(query)) return ExploreResult(emptyList(), hasMore = false)
             if (FeatureFlags.disableLiveGitHubPassthrough) {
                 log.info("Live GitHub passthrough disabled; skipping explore query={} page={}", queryHash(query), page)
                 return ExploreResult(emptyList(), hasMore = false)
@@ -322,7 +298,7 @@ class GitHubSearchClient(
                 if (repos.isEmpty()) return@withPermit ExploreResult(emptyList(), hasMore = false)
 
                 val filtered = repos.filter { repo ->
-                    !repo.archived && !repo.disabled && !repoIsBlocked(repo)
+                    !repo.archived && !repo.disabled && !BlockedTerms.isInRepo(repo.topics, repo.description)
                 }
 
                 val withInstallers = coroutineScope {
@@ -383,7 +359,7 @@ class GitHubSearchClient(
             nameMatch = nameMatch,
         )
         if (repos.isEmpty()) return emptyList()
-        val candidates = repos.filterNot { repoIsBlocked(it) }
+        val candidates = repos.filterNot { BlockedTerms.isInRepo(it.topics, it.description) }
         return coroutineScope {
             candidates.map { repo ->
                 async { installableOrNull(repo, platform, userToken, windowsPackages, fileDeadline) }

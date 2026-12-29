@@ -99,13 +99,64 @@ Termination: two full pattern cycles with zero placements = every queue is
 empty or window-blocked → stop. Exhausted pools below target size are fine;
 the feed is just shorter and `hasMore` goes false earlier.
 
+## /v1/feed/candidates and /v1/feed/topics: ranking on the device
+
+`/v1/feed` is one list for everybody, so it cannot know that a reader uses a
+podcast player and a password manager. The app can. These two endpoints give it
+the raw material, and it ranks For You by itself. The feed tells the server nothing
+about what a person has, stars, opens or hides.
+
+```
+GET /v1/feed/candidates?platform={android|windows|macos|linux}
+GET /v1/feed/topics?platform={android|windows|macos|linux}
+```
+
+`platform` and `windows_packages=true` mean the same as on `/v1/feed`. There is no
+paging: a caller always gets the whole list.
+
+```json
+{ "items": [ { "repo": { RepoResponse... }, "quality": 0.71, "rising": 0.36, "fresh": 0.12 } ],
+  "generatedAt": "2026-12-29T09:00:01Z", "rotation": "2026-12-29" }
+
+{ "topics": { "15634981": ["game-engine", "gamedev"] }, "generatedAt": "2026-12-29T09:00:01Z" }
+```
+
+**Good apps** (`FeedRepository.candidateSignals`): the `/v1/feed` gate, plus at
+least 50 stars, 100 downloads and a description, no blocked terms, and no repo with
+3,000 stars or more and fewer downloads than 2% of them. In December 2026 that was
+7,156 apps for Android, 9,526 for Windows and 18,377 in all.
+
+**Candidates** (`FeedCandidatePicker`, pure): 1,500 a day. A fifth are the fastest
+rising, a fifth the best releases of the last 14 days, the rest a draw from all good
+apps, seeded by the day, where better apps come up more often. Each carries three
+scores:
+
+- `quality`, 0 to 1: stars, downloads and release age.
+- `rising`: stars and downloads gained per day (`repo_daily_snapshot` velocity)
+  against the totals. 0 below 100 stars or 3 stars a day.
+- `fresh`: quality that fades within days of the platform's own release.
+
+`repo` has only what a card shows. Nulls and default values are left out, the
+description is cut at 300 characters, and `latestReleaseDate` and
+`latestReleaseTag` are the platform's own. Just under 300 KB gzipped.
+
+**Topics**: every good app, minus topics that only one app uses (they match nothing)
+or more than 8% of apps use (they say nothing). About 120 KB gzipped for Android and 220 KB for Windows. The
+app reads it to describe the apps a person already has, whose topics it doesn't
+store. It is one big list on purpose: a request for a few ids would tell us which
+apps someone has.
+
+Built on first request per `(platform, windows_packages, day)`, rebuilt after 3
+hours. If a rebuild fails, the day's last lists stay. The build reads the whole good set, 0.2 to 4 seconds depending on the cache,
+and the CDN keeps nearly all requests away from it.
+
 ## Privacy stance
 
 Tier 0 only: every ranking input (stars, release dates, the scores computed
 by `SignalAggregationWorker`) is server-side catalog data. The endpoint
 reads no header that identifies the caller and writes nothing per-request.
-Personalization, when it ships, happens on-device in the client against
-this shared stream ("feed that learns you, without us ever knowing you").
+Personalization happens on-device in the client, against the shared
+candidates above ("feed that learns you, without us ever knowing you").
 
 ## v1.5+ roadmap
 
