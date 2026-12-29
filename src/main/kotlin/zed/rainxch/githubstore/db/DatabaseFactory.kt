@@ -105,6 +105,7 @@ object DatabaseFactory {
             "V22__repos_platform_releases.sql",
             "V23__reviews.sql",
             "V24__windows_packages.sql",
+            "V25__feed_exposure_rotation.sql",
         )
         for (migration in migrations) {
             val rawSql = this::class.java.classLoader

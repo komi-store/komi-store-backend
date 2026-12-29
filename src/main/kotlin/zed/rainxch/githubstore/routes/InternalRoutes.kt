@@ -88,7 +88,7 @@ fun Route.internalRoutes(
         // it right after a deploy so the badge data appears immediately instead of
         // waiting for the worker's next cycle. Idempotent. Going forward the
         // worker keeps it fresh automatically; this is the manual kick. `filled`
-        // is the repo count updated (0 ⇒ no repo has >=2 daily snapshots yet).
+        // is how many repos changed (0 is normal once the worker ran today).
         post("/run-daily-stars") {
             if (!authorized(call, adminToken)) {
                 return@post respondNotFound(call)

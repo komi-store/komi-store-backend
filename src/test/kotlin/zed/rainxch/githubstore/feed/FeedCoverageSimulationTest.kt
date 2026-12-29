@@ -20,9 +20,9 @@ import kotlin.test.assertTrue
  * The model freezes a static popularity+recency base per repo (the real
  * FeedRankScorer computes it; velocity is null = cold start, so momentum is 0
  * and the base drives ranking), then runs an N-day rotation picking the top-F by
- * `cooldown × base` each day, recording exposures exactly like the real
- * day-gated write. If a future change weakens the frequency term, the frequency
- * arm's coverage collapses toward the recency-only arm and this test fails.
+ * `cooldown × base` each day, recording every placed repo with a plain count. If
+ * a future change weakens the frequency term, the frequency arm's coverage
+ * collapses toward the recency-only arm and this test fails.
  */
 class FeedCoverageSimulationTest {
 
@@ -48,7 +48,7 @@ class FeedCoverageSimulationTest {
     // when never shown). Reused by both arms so they differ ONLY in cooldown.
     private val base: Map<Long, Double> = run {
         val ranked = FeedRankScorer.rank(
-            repos.map { FeedRankScorer.Input(it.id, null, null, it.stars, it.downloads, it.relDays, null, 0) }
+            repos.map { FeedRankScorer.Input(it.id, null, null, it.stars, it.downloads, it.relDays, null, 0.0) }
         )
         ranked.associate { it.id to (FeedRankScorer.W_POPULARITY * it.popularity + FeedRankScorer.W_RECENCY * it.recency) }
     }
@@ -77,7 +77,7 @@ class FeedCoverageSimulationTest {
 
     @Test
     fun `frequency cooldown covers more of the tail than recency-only`() {
-        val frequencyCoverage = simulate { dss, c -> CooldownFactor.factor(dss, c) }
+        val frequencyCoverage = simulate { dss, c -> CooldownFactor.factor(dss, c.toDouble()) }
 
         // Recency-only control: same FLOOR/TAU, but ignores shown_count — the
         // pre-fix design the brief proved insufficient.
@@ -100,5 +100,38 @@ class FeedCoverageSimulationTest {
             recencyOnlyCoverage < eligibleSize,
             "recency-only unexpectedly covered the whole pool — distribution no longer exercises the regression",
         )
+    }
+
+    // The largest projects also gain the most stars every day. They must still
+    // make room for others.
+    @Test
+    fun `the top of the feed changes every day although growth does not`() {
+        val lastShown = HashMap<Long, Int>()
+        val shownBefore = HashMap<Long, Double>()
+        val tops = (0 until 30).map { day ->
+            val ranked = FeedRankScorer.rank(
+                repos.map { r ->
+                    val days = lastShown[r.id]?.let { day - it }
+                    FeedRankScorer.Input(
+                        id = r.id,
+                        starVelocityEwma = r.stars / 500.0,
+                        dlVelocityEwma = r.downloads / 500.0,
+                        stars = r.stars,
+                        downloads = r.downloads,
+                        daysSinceRelease = r.relDays,
+                        daysSinceShown = days,
+                        shownCount = days?.let { CooldownFactor.faded(shownBefore.getValue(r.id) + 1, it) } ?: 0.0,
+                    )
+                }
+            )
+            ranked.take(50).forEach { r ->
+                shownBefore[r.id] = lastShown[r.id]?.let { CooldownFactor.faded(shownBefore.getValue(r.id) + 1, day - it) } ?: 0.0
+                lastShown[r.id] = day
+            }
+            ranked.take(20).map { it.id }.toSet()
+        }
+        val kept = tops.zipWithNext { a, b -> a.intersect(b).size }
+        assertTrue(kept.max() <= 1, "top 20 kept from one day to the next: $kept")
+        assertTrue(tops.flatten().toSet().size >= 200, "only ${tops.flatten().toSet().size} repos led the feed in 30 days")
     }
 }
