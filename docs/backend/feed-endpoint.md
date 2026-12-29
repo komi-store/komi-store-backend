@@ -138,7 +138,7 @@ scores:
 
 `repo` has only what a card shows. Nulls and default values are left out, the
 description is cut at 300 characters, and `latestReleaseDate` and
-`latestReleaseTag` are the platform's own. About 270 KB gzipped.
+`latestReleaseTag` are the platform's own. Just under 300 KB gzipped.
 
 **Topics**: every good app, minus topics that only one app uses (they match nothing)
 or more than 8% of apps use (they say nothing). About 120 KB gzipped for Android and 220 KB for Windows. The
