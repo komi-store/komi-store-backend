@@ -146,9 +146,9 @@ class RepoRefreshWorker(
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                // Often a locked row. The other repos of the batch still get their turn.
                 failed++
-                log.warn("Could not save the refresh of {}: {}", fullName, e.message)
+                log.warn("Could not refresh {}: {}", fullName, e.message)
+                moveToBack(id, fullName)
             }
             delay(pacePerRepo)
         }
@@ -191,8 +191,19 @@ class RepoRefreshWorker(
         out
     }
 
+    // Otherwise a repo that fails every time takes a slot of every cycle. A row
+    // that is still locked can't be moved, so it stays first and is tried again.
+    private fun moveToBack(id: Long, fullName: String) {
+        try {
+            touch(id)
+        } catch (e: Exception) {
+            log.warn("Could not move {} to the back of the queue: {}", fullName, e.message)
+        }
+    }
+
     private fun touch(repoId: Long) {
         transaction {
+            maxAttempts = 1
             val conn = TransactionManager.current().connection.connection as java.sql.Connection
             conn.prepareStatement("UPDATE repos SET indexed_at = ? WHERE id = ?").use { ps ->
                 ps.setObject(1, OffsetDateTime.now())

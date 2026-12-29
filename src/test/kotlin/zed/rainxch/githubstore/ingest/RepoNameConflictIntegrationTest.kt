@@ -41,6 +41,8 @@ class RepoNameConflictIntegrationTest {
     // What GitHub answers for ids instead of the repo or a 404.
     private var idAnswer: (() -> HttpStatusCode)? = null
     private val askedIds = CopyOnWriteArrayList<Long>()
+    private val blockedNames = mutableSetOf<String>()
+    private val blocked = HttpStatusCode(451, "Unavailable For Legal Reasons")
 
     private val gitHub = MockEngine { request ->
         val path = request.url.encodedPath
@@ -55,7 +57,9 @@ class RepoNameConflictIntegrationTest {
             idAnswer?.let { return@MockEngine respond("""{"message":"no"}""", it(), json) }
             onGitHub.entries.firstOrNull { it.value == id }
         } else {
-            onGitHub.entries.firstOrNull { it.key == path.removePrefix("/repos/") }
+            val name = path.removePrefix("/repos/")
+            if (name in blockedNames) return@MockEngine respond("""{"message":"blocked"}""", blocked, json)
+            onGitHub.entries.firstOrNull { it.key == name }
         }
         if (repo == null) respond("""{"message":"Not Found"}""", HttpStatusCode.NotFound, json)
         else respond(repoJson(repo.value, repo.key), HttpStatusCode.OK, json)
@@ -214,6 +218,25 @@ class RepoNameConflictIntegrationTest {
         assertEquals(listOf("a/broken"), failed)
         assertEquals(mapOf(1L to "a/one", 2L to "a/broken", 3L to "a/three"), rows())
         assertEquals(2L, count("repos WHERE latest_release_tag = 'v1' AND id IN (1, 3)"))
+    }
+
+    @Test
+    fun `the refresh job moves a repo it can't refresh to the back and goes on`() {
+        store(1, "a/recreated")
+        store(2, "a/blocked")
+        store(3, "a/three")
+        sql("UPDATE repos SET indexed_at = NOW() - INTERVAL '10 days' + id * INTERVAL '1 day'")
+        onGitHub["a/recreated"] = 10
+        idAnswer = { blocked }
+        blockedNames += "a/blocked"
+        onGitHub["a/three"] = 3
+
+        runBlocking { RepoRefreshWorker(client).processBatch() }
+
+        assertEquals(listOf(1L), askedIds.toList())
+        assertEquals(mapOf(1L to "a/recreated", 2L to "a/blocked", 3L to "a/three"), rows())
+        assertEquals(1L, count("repos WHERE latest_release_tag = 'v1' AND id = 3"))
+        assertEquals(3L, count("repos WHERE indexed_at > NOW() - INTERVAL '1 hour'"))
     }
 
     @Test

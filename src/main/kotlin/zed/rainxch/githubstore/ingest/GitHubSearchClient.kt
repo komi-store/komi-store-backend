@@ -480,6 +480,8 @@ class GitHubSearchClient(
             return RefreshResult.TransientFailure
         }
         if (metaResponse.status == HttpStatusCode.NotFound) return RefreshResult.Gone
+        // Blocked for legal reasons, which rarely ends.
+        if (metaResponse.status.value == 451) return RefreshResult.Archived
         if (metaResponse.status != HttpStatusCode.OK) return RefreshResult.TransientFailure
         val repo = metaResponse.body<GitHubRepo>()
         if (repo.archived || repo.disabled) return RefreshResult.Archived

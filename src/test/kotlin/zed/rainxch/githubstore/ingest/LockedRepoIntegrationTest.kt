@@ -211,6 +211,7 @@ class LockedRepoIntegrationTest {
             RepoRefreshWorker(client).processBatch()
         }
         assertEquals("0,50,50", query("SELECT string_agg(stars::text, ',' ORDER BY id) FROM repos"))
+        assertEquals("1", query("SELECT id FROM repos ORDER BY indexed_at LIMIT 1"), "the next run starts with it")
     }
 
     // pg_dump holds this lock on every table until the backup is done.
