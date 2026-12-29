@@ -8,6 +8,7 @@ import zed.rainxch.githubstore.model.RepoOwner
 import zed.rainxch.githubstore.model.RepoResponse
 import zed.rainxch.githubstore.ranking.CooldownFactor
 import zed.rainxch.githubstore.topics.TopicCodeMapper
+import zed.rainxch.githubstore.util.BlockedTerms
 import zed.rainxch.githubstore.util.formatRecency
 import java.sql.ResultSet
 import java.time.OffsetDateTime
@@ -103,14 +104,7 @@ class FeedRepository {
         val sql = buildString {
             append(
                 """
-                SELECT r.id, r.full_name, r.owner, r.name, r.owner_avatar_url, r.description, r.default_branch,
-                       r.html_url, r.stars, r.forks, r.open_issues, r.license_spdx_id, r.license_name,
-                       r.language, r.topics,
-                       r.latest_release_date, r.latest_release_tag, r.download_count,
-                       r.has_installers_android, r.has_installers_windows,
-                       r.has_installers_macos, r.has_installers_linux, r.platform_releases, r.windows_package,
-                       r.trending_score, r.popularity_score, r.daily_stars,
-                       r.updated_at_gh, r.created_at_gh, r.pushed_at_gh,
+                SELECT $REPO_COLUMNS,
                        s.star_velocity_ewma, s.dl_velocity_ewma,
                        fe.last_shown_epochday, fe.previous_shown_epochday, fe.shown_before
                 FROM (
@@ -119,13 +113,7 @@ class FeedRepository {
                     LIMIT ?
                 ) best
                 JOIN repos r ON r.id = best.id
-                LEFT JOIN LATERAL (
-                    SELECT star_velocity_ewma, dl_velocity_ewma
-                    FROM repo_daily_snapshot
-                    WHERE repo_id = r.id AND star_velocity_ewma IS NOT NULL
-                    ORDER BY snapshot_date DESC
-                    LIMIT 1
-                ) s ON true
+                $LATEST_VELOCITY
                 LEFT JOIN feed_exposure fe ON fe.repo_id = r.id AND fe.platform = ?
                 """.trimIndent()
             )
@@ -162,6 +150,74 @@ class FeedRepository {
                         )
                     )
                 }
+            }
+        }
+        results
+    }
+
+    /**
+     * Every good app for [platform], with the signals FeedCandidatePicker scores.
+     * Stricter than the feed's gate, because the picker also draws from the long
+     * tail: enough stars and downloads to be real, a description to match on, and
+     * no repo with thousands of stars that nearly nobody downloads (bought stars,
+     * or not really an app).
+     */
+    suspend fun candidateSignals(
+        platform: String?,
+        todayEpochDay: Int,
+        windowsPackages: Boolean,
+    ): List<CandidateSignals> = newSuspendedTransaction(Dispatchers.IO) {
+        val platformColumn = platformColumn(platform)
+        val sql = buildString {
+            append(
+                """
+                SELECT r.id, r.stars, r.download_count, r.description, r.topics,
+                       r.latest_release_date, r.platform_releases, r.windows_package,
+                       s.star_velocity_ewma, s.dl_velocity_ewma
+                FROM repos r
+                $LATEST_VELOCITY
+                WHERE ${eligibleGateWhere(platformColumn)}
+                  AND r.stars >= $GOOD_MIN_STARS AND r.download_count >= $GOOD_MIN_DOWNLOADS
+                  AND r.description <> ''
+                  AND (r.stars < 3000 OR r.download_count >= r.stars * 0.02)
+                """.trimIndent()
+            )
+            if (!windowsPackages) append(" AND ").append(platformColumn ?: WindowsPackageColumn.IS_INSTALLABLE)
+            append(" ORDER BY r.id")
+        }
+
+        val conn = TransactionManager.current().connection.connection as java.sql.Connection
+        val results = mutableListOf<CandidateSignals>()
+        conn.prepareStatement(sql).use { stmt ->
+            stmt.setInt(1, FEED_GATE_STALE_DAYS)
+            stmt.executeQuery().use { rs ->
+                while (rs.next()) {
+                    val topics = rs.topics()
+                    if (BlockedTerms.isInRepo(topics, rs.getString("description"))) continue
+                    results.add(
+                        CandidateSignals(
+                            id = rs.getLong("id"),
+                            stars = rs.getInt("stars"),
+                            downloads = rs.getLong("download_count"),
+                            daysSinceRelease = rs.daysSincePlatformRelease(platform, todayEpochDay),
+                            starsPerDay = rs.getDouble("star_velocity_ewma"),
+                            downloadsPerDay = rs.getDouble("dl_velocity_ewma"),
+                            topics = topics,
+                        )
+                    )
+                }
+            }
+        }
+        results
+    }
+
+    suspend fun reposByIds(ids: List<Long>): List<RepoResponse> = newSuspendedTransaction(Dispatchers.IO) {
+        val conn = TransactionManager.current().connection.connection as java.sql.Connection
+        val results = mutableListOf<RepoResponse>()
+        conn.prepareStatement("SELECT $REPO_COLUMNS FROM repos r WHERE r.id = ANY(?)").use { stmt ->
+            stmt.setArray(1, conn.createArrayOf("bigint", ids.toTypedArray()))
+            stmt.executeQuery().use { rs ->
+                while (rs.next()) results.add(rs.toRepoResponse())
             }
         }
         results
@@ -384,15 +440,28 @@ class FeedRepository {
         return (todayEpochDay - releasedEpochDay).coerceAtLeast(0)
     }
 
+    // Cards show the date of the platform's own release, so an old Android build
+    // must not count as fresh because a Windows one came out yesterday.
+    private fun ResultSet.daysSincePlatformRelease(platform: String?, todayEpochDay: Int): Int {
+        val published = PlatformReleasesColumn.decode(getString("platform_releases"))?.get(platform)?.publishedAt
+            ?: WindowsPackageColumn.decode(getString("windows_package"))?.publishedAt?.takeIf { platform == "windows" }
+        val released = published
+            ?.let { runCatching { OffsetDateTime.parse(it) }.getOrNull() }
+            ?: return daysSinceRelease(todayEpochDay)
+        val releasedEpochDay = released.withOffsetSameInstant(ZoneOffset.UTC).toLocalDate().toEpochDay().toInt()
+        return (todayEpochDay - releasedEpochDay).coerceAtLeast(0)
+    }
+
+    private fun ResultSet.topics(): List<String> =
+        (getArray("topics")?.array as? Array<*>)?.filterIsInstance<String>().orEmpty()
+
     private fun ResultSet.toRepoResponse(): RepoResponse {
         // Not parsed from the string: Postgres writes "2026-12-10 19:16:23+00",
         // which OffsetDateTime.parse rejects.
         val recencyDays = getObject("latest_release_date", OffsetDateTime::class.java)?.let {
             ChronoUnit.DAYS.between(it.toInstant(), OffsetDateTime.now().toInstant()).toInt().coerceAtLeast(0)
         }
-        @Suppress("UNCHECKED_CAST")
-        val topics: List<String> = (getArray("topics")?.array as? Array<Any?>)
-            ?.filterIsInstance<String>() ?: emptyList()
+        val topics = topics()
 
         return RepoResponse(
             id = getLong("id"),
@@ -449,6 +518,17 @@ data class EligibleRepo(
     val shownCount: Double,
 )
 
+// One good app plus the signals feed/FeedCandidatePicker scores it by.
+data class CandidateSignals(
+    val id: Long,
+    val stars: Int,
+    val downloads: Long,
+    val daysSinceRelease: Int,
+    val starsPerDay: Double,
+    val downloadsPerDay: Double,
+    val topics: List<String>,
+)
+
 // Quality-gate stale window: a repo with no release in this many days is dropped
 // from the feed regardless of stars. Brief §10 proposes 365d; env-overridable.
 // `get()` (no backing field) so an env change takes effect on the next daily
@@ -464,6 +544,28 @@ val FEED_ELIGIBLE_LIMIT: Int
     get() = System.getenv("FEED_ELIGIBLE_LIMIT")?.toIntOrNull()?.takeIf { it >= 1 } ?: 5_000
 
 private const val EXPOSURE_WRITE_CHUNK = 1_000
+
+// What toRepoResponse reads, for queries that alias repos as r.
+private const val REPO_COLUMNS = """r.id, r.full_name, r.owner, r.name, r.owner_avatar_url, r.description, r.default_branch,
+                       r.html_url, r.stars, r.forks, r.open_issues, r.license_spdx_id, r.license_name,
+                       r.language, r.topics,
+                       r.latest_release_date, r.latest_release_tag, r.download_count,
+                       r.has_installers_android, r.has_installers_windows,
+                       r.has_installers_macos, r.has_installers_linux, r.platform_releases, r.windows_package,
+                       r.trending_score, r.popularity_score, r.daily_stars,
+                       r.updated_at_gh, r.created_at_gh, r.pushed_at_gh"""
+
+// Most recent computed velocity; null until a repo has two snapshots.
+private const val LATEST_VELOCITY = """LEFT JOIN LATERAL (
+                    SELECT star_velocity_ewma, dl_velocity_ewma
+                    FROM repo_daily_snapshot
+                    WHERE repo_id = r.id AND star_velocity_ewma IS NOT NULL
+                    ORDER BY snapshot_date DESC
+                    LIMIT 1
+                ) s ON true"""
+
+private const val GOOD_MIN_STARS = 50
+private const val GOOD_MIN_DOWNLOADS = 100
 
 private const val WINDOWS_APP_PACKAGE = "r.windows_package::json ->> 'kind' = 'app'"
 

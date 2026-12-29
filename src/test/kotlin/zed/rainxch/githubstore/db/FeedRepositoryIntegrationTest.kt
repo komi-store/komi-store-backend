@@ -1,22 +1,37 @@
 package zed.rainxch.githubstore.db
 
+import io.ktor.client.request.get
+import io.ktor.client.statement.bodyAsText
+import io.ktor.http.HttpHeaders
+import io.ktor.http.HttpStatusCode
+import io.ktor.serialization.kotlinx.json.json
+import io.ktor.server.application.install
+import io.ktor.server.plugins.contentnegotiation.ContentNegotiation
+import io.ktor.server.routing.routing
+import io.ktor.server.testing.testApplication
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
+import kotlinx.serialization.json.Json
 import org.jetbrains.exposed.sql.Database
 import org.jetbrains.exposed.sql.transactions.TransactionManager
 import org.jetbrains.exposed.sql.transactions.transaction
 import org.junit.Assume.assumeTrue
 import org.testcontainers.DockerClientFactory
 import org.testcontainers.containers.PostgreSQLContainer
+import zed.rainxch.githubstore.feed.FeedCandidateService
 import zed.rainxch.githubstore.ingest.GitHubOwner
 import zed.rainxch.githubstore.ingest.GitHubRelease
 import zed.rainxch.githubstore.ingest.GitHubRepo
 import zed.rainxch.githubstore.ingest.GitHubSearchClient
 import zed.rainxch.githubstore.ingest.VelocityAggregationWorker
+import zed.rainxch.githubstore.model.FeedCandidatesResponse
 import zed.rainxch.githubstore.ranking.CooldownFactor
+import zed.rainxch.githubstore.reviews.InMemoryReviewStore
+import zed.rainxch.githubstore.reviews.RepoRatings
+import zed.rainxch.githubstore.routes.feedCandidateRoutes
 import zed.rainxch.githubstore.windows.PackageVerdict
 import zed.rainxch.githubstore.windows.PostgresWindowsPackageStore
 import zed.rainxch.githubstore.windows.WindowsPackageFile
@@ -305,6 +320,74 @@ class FeedRepositoryIntegrationTest {
         assertEquals(setOf(201L, 203L), pool(null))
         assertEquals(setOf(203L), pool("macos"))
         runBlocking { FeedRepository().coverageStats("windows", today) }
+    }
+
+    @Test
+    fun `candidates are good apps for the platform, scored by its own release`() {
+        seedWindowsPackages()
+        execute(
+            """
+            INSERT INTO repos (id, full_name, owner, name, description, html_url, stars, forks, download_count,
+                latest_release_date, topics, has_installers_android, has_installers_windows, platform_releases)
+            SELECT id, 'q/' || id, 'q', 'q' || id, description, 'https://github.com/q/' || id, stars, 1, downloads,
+                NOW(), ARRAY['x'], true, true, '{"android": {"tag": "v1", "publishedAt": "2020-01-01T00:00:00Z"}}'
+            FROM (VALUES
+                (301, 'few stars', 49, 5000),
+                (302, 'few downloads', 400, 99),
+                (303, NULL, 400, 5000),
+                (304, 'nobody downloads it', 20000, 300),
+                (305, 'an nsfw gallery', 400, 5000),
+                (306, 'a good one', 400, 5000)
+            ) AS v (id, description, stars, downloads)
+            """.trimIndent()
+        )
+        val feed = FeedRepository()
+        val today = LocalDate.now(ZoneOffset.UTC).toEpochDay().toInt()
+        fun candidates(platform: String?, windowsPackages: Boolean = false) = runBlocking {
+            feed.candidateSignals(platform, today, windowsPackages).associateBy { it.id }
+        }
+
+        assertEquals(setOf(1L, 3L, 306L), candidates("android").keys)
+        assertTrue(candidates("android").getValue(306).daysSinceRelease > 2_000, "the old Android build counted as fresh")
+        assertEquals(0, candidates("windows").getValue(306).daysSinceRelease)
+
+        assertEquals(setOf(2L, 306L), candidates("windows").keys)
+        assertEquals(setOf(2L, 306L, 201L, 203L), candidates("windows", windowsPackages = true).keys)
+        assertTrue(201L !in candidates(null).keys && 203L in candidates(null).keys)
+
+        execute("UPDATE repos SET windows_package = replace(windows_package, 'null', '\"2020-01-01T00:00:00Z\"') WHERE id = 201")
+        assertTrue(candidates("windows", windowsPackages = true).getValue(201).daysSinceRelease > 2_000, "the old ZIP counted as fresh")
+
+        assertEquals(setOf(1L, 306L), runBlocking { feed.reposByIds(listOf(1, 306, 999)) }.map { it.id }.toSet())
+    }
+
+    @Test
+    fun `the candidate routes send only what the app needs`() = testApplication {
+        seedWindowsPackages()
+        application {
+            install(ContentNegotiation) { json(Json { encodeDefaults = true }) }
+            routing {
+                feedCandidateRoutes(FeedCandidateService(FeedRepository()), RepoRatings(InMemoryReviewStore(), enabled = false))
+            }
+        }
+
+        // Fields without a value are left out, so the reader has to accept that, as the app does.
+        val json = Json { explicitNulls = false }
+        val android = client.get("/feed/candidates?platform=android")
+        assertEquals("public, max-age=900, s-maxage=3600", android.headers[HttpHeaders.CacheControl])
+        val items = json.decodeFromString<FeedCandidatesResponse>(android.bodyAsText()).items
+        assertEquals(setOf(1L, 3L), items.map { it.repo.id }.toSet())
+        assertEquals(listOf("privacy", "android"), items.first { it.repo.id == 1L }.repo.topics)
+        assertTrue("null" !in android.bodyAsText() && "updatedAt" !in android.bodyAsText(), android.bodyAsText())
+
+        val windows = client.get("/feed/candidates?platform=windows&windows_packages=true").bodyAsText()
+        val zipped = json.decodeFromString<FeedCandidatesResponse>(windows).items.first { it.repo.id == 201L }.repo
+        assertTrue(zipped.hasInstallersWindows)
+        assertEquals("v1", zipped.latestReleaseTag)
+
+        assertEquals(HttpStatusCode.OK, client.get("/feed/topics?platform=android").status)
+        assertEquals(HttpStatusCode.BadRequest, client.get("/feed/candidates?platform=ios").status)
+        assertEquals(HttpStatusCode.BadRequest, client.get("/feed/topics?platform=ios").status)
     }
 
     @Test
