@@ -32,6 +32,7 @@ import zed.rainxch.githubstore.reviews.InMemoryReviewStore
 import zed.rainxch.githubstore.reviews.RepoRatings
 import zed.rainxch.githubstore.routes.healthRoutes
 import zed.rainxch.githubstore.routes.repoRefreshRoutes
+import zed.rainxch.githubstore.windows.WindowsPackageLookup
 import zed.rainxch.githubstore.windows.WindowsPackages
 import java.sql.Connection
 import java.sql.DriverManager
@@ -114,6 +115,25 @@ class LockedRepoIntegrationTest {
         } finally {
             server.stop(gracePeriodMillis = 0, timeoutMillis = 1_000)
         }
+    }
+
+    @Test
+    fun `a save that waited keeps the score and package written meanwhile`() = runBlocking<Unit> {
+        val written = """{"kind":"app","tag":"v9"}"""
+        connect().use { other ->
+            other.lockRepo(1)
+            val unread = WindowsPackageLookup(found = null, isComplete = false)
+            val saving = async { client.persist(fetched(1).copy(windowsPackage = unread)) }
+            awaitBlocked()
+            other.createStatement().use {
+                it.execute("UPDATE repos SET search_score = 0.875, windows_package = '$written' WHERE id = 1")
+            }
+            other.commit()
+            saving.await()
+        }
+        assertEquals("0.875", query("SELECT search_score FROM repos WHERE id = 1"))
+        assertEquals(written, query("SELECT windows_package FROM repos WHERE id = 1"))
+        assertEquals("50", query("SELECT stars FROM repos WHERE id = 1"))
     }
 
     private fun fetched(id: Long) = GitHubSearchClient.RepoWithRelease(
