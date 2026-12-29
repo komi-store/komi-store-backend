@@ -68,17 +68,19 @@ class VelocityAggregationWorker(
     // Re-entry point for ad-hoc / operator execution.
     suspend fun runOnce(): Boolean = tryRunCycle()
 
-    // Operator on-demand daily_stars fill: runs ONLY the trailing-24h star-delta
-    // UPDATE (not the full velocity cycle), returns the number of repos whose
-    // value changed. Idempotent — safe to call repeatedly. No advisory lock: the
-    // UPDATE is a single idempotent statement, so a concurrent scheduled cycle
-    // just writes the same values.
-    suspend fun runDailyStarsNow(): Int = newSuspendedTransaction(
-        Dispatchers.IO,
-        transactionIsolation = Connection.TRANSACTION_READ_COMMITTED,
-    ) {
-        val conn = TransactionManager.current().connection.connection as java.sql.Connection
-        writeDailyStars(conn)
+    // Operator on-demand daily_stars fill: runs ONLY the trailing-24h star delta
+    // (not the full velocity cycle), returns the number of repos whose value
+    // changed. Idempotent, so it needs no advisory lock: a concurrent scheduled
+    // cycle just writes the same values.
+    suspend fun runDailyStarsNow(): Int = writeDailyStars()
+
+    // The star delta comes before the velocity, because written velocity marks
+    // the day as done (see isDue).
+    private suspend fun tryRunCycle(): Boolean {
+        if (!inTransaction(::isDue)) return false
+        val started = System.currentTimeMillis()
+        val dailyStarsWritten = writeDailyStars()
+        return inTransaction { conn -> writeVelocity(conn, dailyStarsWritten, started) }
     }
 
     /**
@@ -89,35 +91,21 @@ class VelocityAggregationWorker(
      * FdroidSeedWorker). Holding both the SELECT and the UPDATEs in one
      * transaction is fine here: a once-daily pass over ~50k rows of
      * repo_daily_snapshot, a table only the fetcher writes (once/day), so
-     * contention is negligible.
-     *
-     * READ COMMITTED because writeDailyStars updates thousands of `repos` rows
-     * while the fetcher and requests write to them. Under the pool's REPEATABLE
-     * READ any row they touch meanwhile fails the whole cycle (SQLSTATE 40001).
+     * contention is negligible. Nothing in it may write to `repos`.
      */
-    private suspend fun tryRunCycle(): Boolean = newSuspendedTransaction(
-        Dispatchers.IO,
-        transactionIsolation = Connection.TRANSACTION_READ_COMMITTED,
-    ) {
-        val conn = TransactionManager.current().connection.connection as java.sql.Connection
+    private fun writeVelocity(conn: Connection, dailyStarsWritten: Int, started: Long): Boolean {
         val locked = conn.prepareStatement("SELECT pg_try_advisory_xact_lock(?)").use { ps ->
             ps.setLong(1, advisoryLockId)
             ps.executeQuery().use { rs -> rs.next() && rs.getBoolean(1) }
         }
         if (!locked) {
             log.info("VelocityAggregation skipped: advisory lock held by another instance")
-            return@newSuspendedTransaction false
+            return false
         }
-        if (!isDue(conn)) return@newSuspendedTransaction false
-        val started = System.currentTimeMillis()
-        // Raw 1-day star delta needs only >=2 snapshots, so compute it BEFORE the
-        // velocity window gate below — which would otherwise skip young repos,
-        // exactly the ones most likely to be spiking.
-        val dailyStarsWritten = writeDailyStars(conn)
         val inputs = readInputs(conn)
         if (inputs.isEmpty()) {
             log.info("VelocityAggregation: daily_stars updated for {} repos; no snapshot >={}d old yet for velocity — skipping EWMA", dailyStarsWritten, windowDays)
-            return@newSuspendedTransaction true
+            return true
         }
         val scored = inputs.map { row ->
             val starVel = VelocityScore.ewmaStep(row.prevStarEwma, VelocityScore.perDay(row.curStars, row.pastStars, row.daysBetween))
@@ -127,7 +115,17 @@ class VelocityAggregationWorker(
         val written = writeAll(conn, scored)
         val elapsed = System.currentTimeMillis() - started
         log.info("VelocityAggregation cycle: {} repos scored, {} velocity rows, {} daily_stars, {} ms", scored.size, written, dailyStarsWritten, elapsed)
-        true
+        return true
+    }
+
+    // READ COMMITTED because the fetcher and requests write to `repos` all day.
+    // Under the pool's REPEATABLE READ any row they touch meanwhile fails the
+    // whole cycle (SQLSTATE 40001).
+    private suspend fun <T> inTransaction(block: (Connection) -> T): T = newSuspendedTransaction(
+        Dispatchers.IO,
+        transactionIsolation = Connection.TRANSACTION_READ_COMMITTED,
+    ) {
+        block(TransactionManager.current().connection.connection as Connection)
     }
 
     // Today's snapshot has landed and has no velocity yet.
@@ -146,7 +144,26 @@ class VelocityAggregationWorker(
     // are not in the join, so daily_stars stays NULL ("insufficient history",
     // never 0-as-unknown). Idempotent within the UTC day: the same (today, prev)
     // snapshot pair yields the same delta on re-run.
-    private fun writeDailyStars(conn: java.sql.Connection): Int =
+    //
+    // Requests update `repos` too and wait for every row held here. Holding them
+    // for a whole cycle took the API down on 2026-12-29, so the slow read comes
+    // first and each small step commits.
+    private suspend fun writeDailyStars(): Int {
+        val changes = inTransaction { conn ->
+            refreshStatistics(conn)
+            readDailyStarChanges(conn)
+        }
+        changes.chunked(REPOS_PER_STEP).forEach { step -> inTransaction { conn -> writeStep(conn, step) } }
+        return changes.size
+    }
+
+    // Autovacuum gets to this table every few days. Until then the planner takes
+    // today's 50k rows for a single one, and the queries here need minutes.
+    private fun refreshStatistics(conn: Connection) {
+        conn.createStatement().use { it.execute("ANALYZE repo_daily_snapshot") }
+    }
+
+    private fun readDailyStarChanges(conn: Connection): List<DailyStars> =
         conn.prepareStatement(
             """
             WITH today AS (
@@ -160,14 +177,29 @@ class VelocityAggregationWorker(
                 WHERE snapshot_date < (NOW() AT TIME ZONE 'UTC')::date
                 ORDER BY repo_id, snapshot_date DESC
             )
-            UPDATE repos r
-            SET daily_stars = GREATEST(t.stars - p.prev_stars, 0)
+            SELECT r.id, GREATEST(t.stars - p.prev_stars, 0) AS daily_stars
             FROM today t
             JOIN prev p ON p.repo_id = t.repo_id
-            WHERE r.id = t.repo_id
-              AND r.daily_stars IS DISTINCT FROM GREATEST(t.stars - p.prev_stars, 0)
+            JOIN repos r ON r.id = t.repo_id
+            WHERE r.daily_stars IS DISTINCT FROM GREATEST(t.stars - p.prev_stars, 0)
+            ORDER BY r.id
             """.trimIndent()
-        ).use { it.executeUpdate() }
+        ).use { ps ->
+            ps.executeQuery().use { rs ->
+                buildList { while (rs.next()) add(DailyStars(rs.getLong("id"), rs.getInt("daily_stars"))) }
+            }
+        }
+
+    private fun writeStep(conn: Connection, step: List<DailyStars>) {
+        conn.prepareStatement("UPDATE repos SET daily_stars = ? WHERE id = ?").use { ps ->
+            step.forEach { change ->
+                ps.setInt(1, change.stars)
+                ps.setLong(2, change.repoId)
+                ps.addBatch()
+            }
+            ps.executeBatch()
+        }
+    }
 
     private fun readInputs(conn: java.sql.Connection): List<VelocityInput> {
         val out = mutableListOf<VelocityInput>()
@@ -261,9 +293,12 @@ class VelocityAggregationWorker(
         val prevDlEwma: Double?,
     )
 
+    private data class DailyStars(val repoId: Long, val stars: Int)
+
     private data class ScoredVelocity(val repoId: Long, val starVelocity: Double, val dlVelocity: Double)
 
     companion object {
         const val WORKER_NAME = "velocity-aggregation"
+        private const val REPOS_PER_STEP = 200
     }
 }
