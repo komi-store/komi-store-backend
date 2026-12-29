@@ -10,6 +10,7 @@ import zed.rainxch.githubstore.db.MeilisearchClient
 import zed.rainxch.githubstore.db.RepoRepository
 import zed.rainxch.githubstore.db.SearchMissRepository
 import zed.rainxch.githubstore.db.SearchRepository
+import zed.rainxch.githubstore.feed.FeedCandidateService
 import zed.rainxch.githubstore.feed.FeedService
 import zed.rainxch.githubstore.ingest.GitHubDeviceClient
 import zed.rainxch.githubstore.ingest.GitHubResourceClient
@@ -57,6 +58,7 @@ fun Application.configureRouting() {
     val oauthExchangeService by inject<OAuthExchangeService>()
     val oauthServiceAuth by inject<OAuthServiceAuth>()
     val feedService by inject<FeedService>()
+    val feedCandidateService by inject<FeedCandidateService>()
     val feedRepository by inject<FeedRepository>()
     val velocityWorker by inject<VelocityAggregationWorker>()
     val reviewStore by inject<ReviewStore>()
@@ -78,6 +80,7 @@ fun Application.configureRouting() {
             // served from an in-process daily cache + CDN — no GitHub calls,
             // no token, no per-user state.
             feedRoutes(feedService, repoRatings)
+            feedCandidateRoutes(feedCandidateService, repoRatings)
             // Tombstones for pre-1.6 auth paths under /repo/. Declared before
             // repoRoutes so the static segments win over /repo/{owner}/{name}.
             deprecationRoutes()
