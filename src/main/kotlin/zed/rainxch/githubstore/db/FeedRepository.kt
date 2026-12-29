@@ -6,17 +6,18 @@ import org.jetbrains.exposed.sql.transactions.TransactionManager
 import org.jetbrains.exposed.sql.transactions.experimental.newSuspendedTransaction
 import zed.rainxch.githubstore.model.RepoOwner
 import zed.rainxch.githubstore.model.RepoResponse
+import zed.rainxch.githubstore.ranking.CooldownFactor
 import zed.rainxch.githubstore.topics.TopicCodeMapper
 import zed.rainxch.githubstore.util.formatRecency
 import java.sql.ResultSet
 import java.time.OffsetDateTime
+import java.time.ZoneOffset
 import java.time.temporal.ChronoUnit
 
 // Candidate-pool queries for the /v1/feed assembler. Each pool is a bounded
 // top-N slice of the curated `repos` table along one quality axis; the
-// FeedAssembler interleaves them with diversity windows. Queries run once
-// per (platform, epochDay) — FeedService caches the assembled result — so
-// none of this is on the per-request hot path.
+// FeedAssembler interleaves them with diversity windows. FeedService caches
+// the assembled result for 3h, so none of this is on the per-request hot path.
 class FeedRepository {
 
     suspend fun trendingPool(platform: String?, limit: Int = 100): List<RepoResponse> =
@@ -72,11 +73,11 @@ class FeedRepository {
     // ── feed-v2: single eligible-set selection (replaces the four capped pools) ──
 
     /**
-     * The whole eligible quality pool for feed-v2, in one query. Unlike the four
+     * The eligible quality pool for feed-v2, in one query. Unlike the four
      * capped pools above (each a top-N along one axis, so coverage is bounded by
      * union(top-N) ≪ the eligible set), this applies the binary quality gate and
-     * returns every passing repo up to [limit] ≥ E, so cooldown can actually
-     * reach demoted tail repos (design brief §4d).
+     * returns the best [limit] passing repos by search_score, so cooldown can
+     * actually reach demoted tail repos (design brief §4d).
      *
      * Per repo it also pulls the momentum + rotation inputs the read-path scorer
      * needs, all frozen off the request path:
@@ -85,10 +86,10 @@ class FeedRepository {
      *    scorer treats as zero momentum → ranks on the static base);
      *  - feed_exposure cooldown state for (repo, platform).
      *
-     * The cooldown CASE masks `last_shown_epochday == today`: today's own
-     * exposure write must NOT feed today's ranking, or the intraday 3h rebuild
-     * would re-rank against its own writes and tear pagination. With the mask,
-     * every build within a UTC day reads identical cooldown inputs (brief §7).
+     * Today's own exposure write must NOT feed today's ranking, or the intraday
+     * 3h rebuild would re-rank against its own writes and tear pagination. For a
+     * repo already shown today the cooldown inputs are therefore those from
+     * before that showing, the same ones the first build of the day read.
      */
     suspend fun eligiblePool(
         platform: String?,
@@ -111,9 +112,13 @@ class FeedRepository {
                        r.trending_score, r.popularity_score, r.daily_stars,
                        r.updated_at_gh, r.created_at_gh, r.pushed_at_gh,
                        s.star_velocity_ewma, s.dl_velocity_ewma,
-                       CASE WHEN fe.last_shown_epochday < ? THEN fe.last_shown_epochday ELSE NULL END AS last_shown,
-                       COALESCE(fe.shown_count, 0) AS shown_count
-                FROM repos r
+                       fe.last_shown_epochday, fe.previous_shown_epochday, fe.shown_before
+                FROM (
+                    SELECT r.id FROM repos r WHERE ${eligibleGateWhere(platformColumn)}
+                    ORDER BY r.search_score DESC NULLS LAST, r.id
+                    LIMIT ?
+                ) best
+                JOIN repos r ON r.id = best.id
                 LEFT JOIN LATERAL (
                     SELECT star_velocity_ewma, dl_velocity_ewma
                     FROM repo_daily_snapshot
@@ -124,32 +129,36 @@ class FeedRepository {
                 LEFT JOIN feed_exposure fe ON fe.repo_id = r.id AND fe.platform = ?
                 """.trimIndent()
             )
-            // Same gate as coverageStats — single source so the metric's
-            // denominator can't drift from what actually ships. Carries the
-            // make_interval(days => ?) placeholder for staleDays.
-            append(" WHERE ").append(eligibleGateWhere(platformColumn))
             // Deterministic tiebreak: FeedRankScorer.rank sorts stably, so equal
             // keys keep this SQL order → byte-identical ranking per (platform, day).
-            append(" ORDER BY r.id LIMIT ?")
+            append(" ORDER BY r.id")
         }
 
         val conn = TransactionManager.current().connection.connection as java.sql.Connection
         val results = mutableListOf<EligibleRepo>()
         conn.prepareStatement(sql).use { stmt ->
-            stmt.setInt(1, todayEpochDay)
-            stmt.setString(2, exposurePlatform)
-            stmt.setInt(3, staleDays)
-            stmt.setInt(4, limit)
+            stmt.setInt(1, staleDays)
+            stmt.setInt(2, limit)
+            stmt.setString(3, exposurePlatform)
             stmt.executeQuery().use { rs ->
                 while (rs.next()) {
-                    val lastShown = (rs.getObject("last_shown") as? Number)?.toInt()
+                    val lastShown = (rs.getObject("last_shown_epochday") as? Number)?.toInt()
+                    val previousShown = (rs.getObject("previous_shown_epochday") as? Number)?.toInt()
+                    val shownBefore = rs.getDouble("shown_before")
+                    val isShownToday = lastShown == todayEpochDay
+                    val daysSinceShown = (if (isShownToday) previousShown else lastShown)?.let { todayEpochDay - it }
                     results.add(
                         EligibleRepo(
                             repo = rs.toRepoResponse(),
                             starVelocityEwma = (rs.getObject("star_velocity_ewma") as? Number)?.toDouble(),
                             dlVelocityEwma = (rs.getObject("dl_velocity_ewma") as? Number)?.toDouble(),
-                            daysSinceShown = lastShown?.let { todayEpochDay - it },
-                            shownCount = rs.getInt("shown_count"),
+                            daysSinceRelease = rs.daysSinceRelease(todayEpochDay),
+                            daysSinceShown = daysSinceShown,
+                            shownCount = when {
+                                isShownToday -> shownBefore
+                                daysSinceShown == null -> 0.0
+                                else -> CooldownFactor.faded(shownBefore + 1, daysSinceShown)
+                            },
                         )
                     )
                 }
@@ -159,11 +168,10 @@ class FeedRepository {
     }
 
     /**
-     * Records the repos actually PLACED in today's assembled feed for [platform]
-     * (not the whole eligible set — diversity windows drop some, and recording a
-     * never-shown candidate would mis-age its cooldown). Keyed on (repo_id,
-     * platform) only — global, never per-user, so the CDN-shared anonymity
-     * invariant holds.
+     * Records the repos that lead today's assembled feed for [platform] (see
+     * FeedService; recording a repo nobody saw would mis-age its cooldown).
+     * Keyed on (repo_id, platform) only — global, never per-user, so the
+     * CDN-shared anonymity invariant holds.
      *
      * The `WHERE last_shown_epochday < EXCLUDED…` guard makes the write idempotent
      * across the 3h rebuild and a mid-day process restart: a repo already marked
@@ -183,10 +191,13 @@ class FeedRepository {
             INSERT INTO feed_exposure (repo_id, platform, last_shown_epochday, shown_count, last_position, updated_at)
             VALUES (?, ?, ?, 1, ?, NOW())
             ON CONFLICT (repo_id, platform) DO UPDATE
-            SET last_shown_epochday = EXCLUDED.last_shown_epochday,
-                shown_count         = feed_exposure.shown_count + 1,
-                last_position       = EXCLUDED.last_position,
-                updated_at          = NOW()
+            SET last_shown_epochday     = EXCLUDED.last_shown_epochday,
+                previous_shown_epochday = feed_exposure.last_shown_epochday,
+                shown_before            = (feed_exposure.shown_before + 1) *
+                    EXP((feed_exposure.last_shown_epochday - EXCLUDED.last_shown_epochday) / ${CooldownFactor.FADE_DAYS}),
+                shown_count             = feed_exposure.shown_count + 1,
+                last_position           = EXCLUDED.last_position,
+                updated_at              = NOW()
             WHERE feed_exposure.last_shown_epochday IS NULL
                OR feed_exposure.last_shown_epochday < EXCLUDED.last_shown_epochday
             """.trimIndent()
@@ -210,7 +221,8 @@ class FeedRepository {
      * gate as the feed build) so the numerators stay consistent with
      * eligibleCount — a repo surfaced earlier but since archived/stale must not
      * inflate coverageRatio past 1.0:
-     *  - coverageRatio   = currently-eligible repos surfaced in the last 14d / eligible set
+     *  - coverageRatio   = currently-eligible repos surfaced in the last 14d / repos a
+     *    build ranks (the eligible set, up to FEED_ELIGIBLE_LIMIT)
      *  - surfacedOnce30d = eligible repos shown exactly once and not since (the
      *    "one-shot then vanished" failure the brief warns about)
      *  - eliteShareTop10 = concentration of total exposure among the 10 most-shown
@@ -280,7 +292,9 @@ class FeedRepository {
                 platform = exposurePlatform,
                 eligibleCount = eligibleCount,
                 distinctSurfaced14d = distinctSurfaced14d,
-                coverageRatio = if (eligibleCount > 0) distinctSurfaced14d.toDouble() / eligibleCount else 0.0,
+                coverageRatio = if (eligibleCount > 0) {
+                    distinctSurfaced14d.toDouble() / minOf(eligibleCount, FEED_ELIGIBLE_LIMIT.toLong())
+                } else 0.0,
                 surfacedOnce30d = surfacedOnce30d,
                 eliteShareTop10 = if (totalShows > 0) top10Shows.toDouble() / totalShows else 0.0,
             )
@@ -295,8 +309,8 @@ class FeedRepository {
     }
 
     // Shared eligibility gate (brief §4a). One `?` for the stale-window days.
-    // Both eligiblePool (feed build) and coverageStats (the metric denominator)
-    // build their WHERE from this so the two can never disagree.
+    // Both eligiblePool (feed build) and coverageStats build their WHERE from
+    // this so the two can never disagree on which repos pass.
     private fun eligibleGateWhere(platformColumn: String?): String = buildString {
         append("r.archived = FALSE")
         append(" AND (r.stars > 0 OR r.download_count > 0)")
@@ -306,8 +320,8 @@ class FeedRepository {
         // ranks without them for callers that did not ask. Command-line tools stay out.
         when (platformColumn) {
             null -> append(
-                " AND (r.windows_package IS NULL OR $WINDOWS_APP_PACKAGE OR r.has_installers_android" +
-                    " OR r.has_installers_macos OR r.has_installers_linux)"
+                " AND (r.has_installers_android OR r.has_installers_windows OR r.has_installers_macos" +
+                    " OR r.has_installers_linux OR $WINDOWS_APP_PACKAGE)"
             )
             "has_installers_windows" -> append(" AND (r.has_installers_windows = true OR $WINDOWS_APP_PACKAGE)")
             else -> append(" AND r.$platformColumn = true")
@@ -362,14 +376,19 @@ class FeedRepository {
         results
     }
 
+    // Whole UTC days, so it stays the same all day. RepoResponse.releaseRecency
+    // counts back from this moment, and every rebuild would move the ranking.
+    private fun ResultSet.daysSinceRelease(todayEpochDay: Int): Int {
+        val released = getObject("latest_release_date", OffsetDateTime::class.java)
+        val releasedEpochDay = released.withOffsetSameInstant(ZoneOffset.UTC).toLocalDate().toEpochDay().toInt()
+        return (todayEpochDay - releasedEpochDay).coerceAtLeast(0)
+    }
+
     private fun ResultSet.toRepoResponse(): RepoResponse {
-        val releaseDateStr = getString("latest_release_date")
-        val recencyDays = releaseDateStr?.let {
-            try {
-                val releaseDate = OffsetDateTime.parse(it)
-                ChronoUnit.DAYS.between(releaseDate.toInstant(), OffsetDateTime.now().toInstant())
-                    .toInt().coerceAtLeast(0)
-            } catch (_: Exception) { null }
+        // Not parsed from the string: Postgres writes "2026-12-10 19:16:23+00",
+        // which OffsetDateTime.parse rejects.
+        val recencyDays = getObject("latest_release_date", OffsetDateTime::class.java)?.let {
+            ChronoUnit.DAYS.between(it.toInstant(), OffsetDateTime.now().toInstant()).toInt().coerceAtLeast(0)
         }
         @Suppress("UNCHECKED_CAST")
         val topics: List<String> = (getArray("topics")?.array as? Array<Any?>)
@@ -396,7 +415,7 @@ class FeedRepository {
             updatedAt = getString("updated_at_gh"),
             createdAt = getString("created_at_gh"),
             pushedAt = getString("pushed_at_gh"),
-            latestReleaseDate = releaseDateStr,
+            latestReleaseDate = getString("latest_release_date"),
             latestReleaseTag = getString("latest_release_tag"),
             releaseRecency = recencyDays,
             releaseRecencyText = recencyDays?.let { formatRecency(it) },
@@ -425,8 +444,9 @@ data class EligibleRepo(
     val repo: RepoResponse,
     val starVelocityEwma: Double?,
     val dlVelocityEwma: Double?,
+    val daysSinceRelease: Int,
     val daysSinceShown: Int?,
-    val shownCount: Int,
+    val shownCount: Double,
 )
 
 // Quality-gate stale window: a repo with no release in this many days is dropped
@@ -437,9 +457,9 @@ data class EligibleRepo(
 val FEED_GATE_STALE_DAYS: Int
     get() = System.getenv("FEED_GATE_STALE_DAYS")?.toIntOrNull()?.takeIf { it >= 1 } ?: 365
 
-// Upper bound on the eligible set fetched per build. Must stay ≥ E (the ~1–3k
-// genuinely-good pool) or cooldown can't reach the tail (brief §4d). 5000 covers
-// the estimate with headroom while bounding a pathological full-catalog scan.
+// How many eligible repos a build ranks. Far fewer than pass the gate (9k to 38k
+// per platform by December 2026), so the query takes the best ones first; the
+// 5000th still has hundreds of stars. Ten times what one day places.
 val FEED_ELIGIBLE_LIMIT: Int
     get() = System.getenv("FEED_ELIGIBLE_LIMIT")?.toIntOrNull()?.takeIf { it >= 1 } ?: 5_000
 

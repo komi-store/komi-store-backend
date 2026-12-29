@@ -116,6 +116,10 @@ services:
       # to seed signing fingerprints for forge-distributed APKs. Empty →
       # falls back to ForgejoFdroidSeedWorker.DEFAULT_INDEX_URLS.
       FORGEJO_FDROID_INDEX_URLS: ${FORGEJO_FDROID_INDEX_URLS:-}
+      # For You feed. "false" brings back the old pools; the floor (0 to 1,
+      # default 0.6) trades variety for steadier quality. Empty = defaults.
+      FEED_V2_RANKING: ${FEED_V2_RANKING:-}
+      FEED_COOLDOWN_FLOOR: ${FEED_COOLDOWN_FLOOR:-}
       # Explicit environment marker. Internal routes (/v1/internal/*) refuse to
       # register if ADMIN_TOKEN is unset under APP_ENV=production — no
       # accidentally-open dashboard after a bad deploy.
