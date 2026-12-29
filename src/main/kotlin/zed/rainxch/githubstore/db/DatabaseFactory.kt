@@ -12,18 +12,23 @@ object DatabaseFactory {
     private val log = LoggerFactory.getLogger(DatabaseFactory::class.java)
 
     fun init() {
-        val dataSource = hikari()
+        val dataSource = hikari(
+            url = env("DATABASE_URL", "jdbc:postgresql://localhost:5432/githubstore"),
+            user = env("DATABASE_USER", "githubstore"),
+            password = env("DATABASE_PASSWORD", "githubstore"),
+        )
         Database.connect(dataSource)
         runMigrations()
         log.info("Database initialized successfully")
     }
 
-    private fun hikari(): HikariDataSource {
+    // internal so integration tests can use the real pool settings.
+    internal fun hikari(url: String, user: String, password: String): HikariDataSource {
         val config = HikariConfig().apply {
             driverClassName = "org.postgresql.Driver"
-            jdbcUrl = env("DATABASE_URL", "jdbc:postgresql://localhost:5432/githubstore")
-            username = env("DATABASE_USER", "githubstore")
-            password = env("DATABASE_PASSWORD", "githubstore")
+            jdbcUrl = url
+            username = user
+            this.password = password
             // 12 fits the PgTune-shaped "2 × cores + spindles ≈ 10" rule on
             // a 4-vCPU box that also runs Postgres + Meili. The downstream
             // coldQueryGate(8) and persistenceGate(4) already cap fan-out, so
@@ -34,6 +39,10 @@ object DatabaseFactory {
             connectionTimeout = 5_000
             validationTimeout = 3_000
             transactionIsolation = "TRANSACTION_REPEATABLE_READ"
+            // Whoever waits this long for a locked row gives up (SQLSTATE 55P03)
+            // instead of keeping a connection until the lock is gone. Not in
+            // connectionInitSql: with autocommit off that leaves a transaction open.
+            addDataSourceProperty("options", "-c lock_timeout=2500")
             validate()
         }
         return HikariDataSource(config)
@@ -113,7 +122,12 @@ object DatabaseFactory {
                 ?.bufferedReader()?.readText() ?: continue
             val sql = preprocessMigration(migration, rawSql) ?: continue
             try {
-                transaction { exec(sql) }
+                transaction {
+                    // ALTER TABLE has to wait for the nightly backup. Giving up
+                    // would restart the app over and over until the backup is done.
+                    exec("SET LOCAL lock_timeout = 0")
+                    exec(sql)
+                }
             } catch (e: Exception) {
                 val sqlState = (e as? PSQLException)?.sqlState
                     ?: (e.cause as? PSQLException)?.sqlState

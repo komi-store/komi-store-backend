@@ -1,6 +1,7 @@
 package zed.rainxch.githubstore.ingest
 
 import io.sentry.Sentry
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -99,7 +100,7 @@ class RepoRefreshWorker(
         }
     }
 
-    private suspend fun processBatch() {
+    internal suspend fun processBatch() {
         val candidates = pickOldest(batchSize)
         if (candidates.isEmpty()) {
             log.debug("No passthrough repos to refresh")
@@ -114,38 +115,46 @@ class RepoRefreshWorker(
         var failed = 0
 
         for ((id, fullName) in candidates) {
-            when (val result = githubSearch.refreshRepo(fullName)) {
-                is GitHubSearchClient.RefreshResult.Ok -> {
-                    githubSearch.persist(result.repo)
-                    refreshed++
+            try {
+                when (val result = githubSearch.refreshRepo(fullName)) {
+                    is GitHubSearchClient.RefreshResult.Ok -> {
+                        githubSearch.persist(result.repo)
+                        refreshed++
+                    }
+                    GitHubSearchClient.RefreshResult.Gone -> {
+                        // Mark indexed_at to now so we don't keep hammering the 404.
+                        // Real removal from Meili could be wired later; for now we
+                        // leave the Postgres row because events/repo_signals FK to it.
+                        touch(id)
+                        gone++
+                        log.info("Repo gone (404): {}", fullName)
+                    }
+                    GitHubSearchClient.RefreshResult.Archived -> {
+                        touch(id)
+                        archived++
+                        log.info("Repo archived/disabled: {}", fullName)
+                    }
+                    is GitHubSearchClient.RefreshResult.NoUsableRelease -> {
+                        touch(id)
+                        stale++
+                    }
+                    GitHubSearchClient.RefreshResult.TransientFailure -> {
+                        // Don't touch indexed_at so the next cycle retries.
+                        failed++
+                    }
                 }
-                GitHubSearchClient.RefreshResult.Gone -> {
-                    // Mark indexed_at to now so we don't keep hammering the 404.
-                    // Real removal from Meili could be wired later; for now we
-                    // leave the Postgres row because events/repo_signals FK to it.
-                    touch(id)
-                    gone++
-                    log.info("Repo gone (404): {}", fullName)
-                }
-                GitHubSearchClient.RefreshResult.Archived -> {
-                    touch(id)
-                    archived++
-                    log.info("Repo archived/disabled: {}", fullName)
-                }
-                is GitHubSearchClient.RefreshResult.NoUsableRelease -> {
-                    touch(id)
-                    stale++
-                }
-                GitHubSearchClient.RefreshResult.TransientFailure -> {
-                    // Don't touch indexed_at so the next cycle retries.
-                    failed++
-                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                // Often a locked row. The other repos of the batch still get their turn.
+                failed++
+                log.warn("Could not save the refresh of {}: {}", fullName, e.message)
             }
             delay(pacePerRepo)
         }
 
         log.info(
-            "Refresh cycle done: {} refreshed, {} gone, {} archived, {} no-release, {} transient-fail",
+            "Refresh cycle done: {} refreshed, {} gone, {} archived, {} no-release, {} failed",
             refreshed, gone, archived, stale, failed,
         )
     }

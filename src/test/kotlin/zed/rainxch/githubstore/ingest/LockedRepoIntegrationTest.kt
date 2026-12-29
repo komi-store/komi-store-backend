@@ -2,10 +2,14 @@ package zed.rainxch.githubstore.ingest
 
 import io.ktor.client.HttpClient
 import io.ktor.client.engine.cio.CIO
+import io.ktor.client.engine.mock.MockEngine
+import io.ktor.client.engine.mock.respond
 import io.ktor.client.request.get
 import io.ktor.client.request.post
 import io.ktor.client.statement.bodyAsText
+import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpStatusCode
+import io.ktor.http.headersOf
 import io.ktor.serialization.kotlinx.json.json
 import io.ktor.server.application.install
 import io.ktor.server.engine.connector
@@ -14,6 +18,7 @@ import io.ktor.server.netty.Netty
 import io.ktor.server.plugins.contentnegotiation.ContentNegotiation
 import io.ktor.server.routing.route
 import io.ktor.server.routing.routing
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.delay
@@ -28,6 +33,7 @@ import zed.rainxch.githubstore.announcements.AnnouncementsRegistry
 import zed.rainxch.githubstore.db.DatabaseFactory
 import zed.rainxch.githubstore.db.MeilisearchClient
 import zed.rainxch.githubstore.db.RepoRepository
+import zed.rainxch.githubstore.db.SearchMissRepository
 import zed.rainxch.githubstore.reviews.InMemoryReviewStore
 import zed.rainxch.githubstore.reviews.RepoRatings
 import zed.rainxch.githubstore.routes.healthRoutes
@@ -54,7 +60,7 @@ class LockedRepoIntegrationTest {
     @BeforeTest
     fun setUp() {
         assumeTrue("Docker not available, skipping", container != null)
-        execute("TRUNCATE repos CASCADE")
+        execute("TRUNCATE repos, search_misses CASCADE")
         execute(
             "INSERT INTO repos (id, full_name, owner, name, html_url, daily_stars) " +
                 "SELECT i, 'o/r' || i, 'o', 'r' || i, 'https://github.com/o/r' || i, 5 FROM generate_series(1, 3) i"
@@ -136,6 +142,92 @@ class LockedRepoIntegrationTest {
         assertEquals("50", query("SELECT stars FROM repos WHERE id = 1"))
     }
 
+    @Test
+    fun `a locked repo holds up no other repo of the same search`() = runBlocking<Unit> {
+        connect().use { other ->
+            other.lockRepo(2)
+            val saving = async { client.ingest(listOf(fetched(1), fetched(2), fetched(3))) }
+            awaitBlocked()
+            assertEquals("50", query("SELECT stars FROM repos WHERE id = 1 FOR UPDATE NOWAIT"))
+            assertEquals(2, saving.await())
+        }
+        assertEquals("50,0,50", query("SELECT string_agg(stars::text, ',' ORDER BY id) FROM repos"))
+    }
+
+    @Test
+    fun `searches that miss at once all count, and one that can't be counted fails nothing`() = runBlocking<Unit> {
+        val misses = SearchMissRepository()
+        misses.logMiss("nothing like it")
+        connect().use { other ->
+            other.autoCommit = false
+            val lock = "SELECT 1 FROM search_misses FOR UPDATE"
+            other.createStatement().use { it.execute(lock) }
+            val counting = List(3) { async { misses.logMiss("nothing like it") } }
+            awaitBlocked(connections = 3)
+            other.commit()
+            counting.awaitAll()
+            assertEquals("4", query("SELECT miss_count FROM search_misses"))
+
+            other.createStatement().use { it.execute(lock) }
+            misses.logMiss("nothing like it")
+        }
+        assertEquals("4", query("SELECT miss_count FROM search_misses"))
+    }
+
+    @Test
+    fun `the score job skips the chunk with a locked repo and saves the next`() = runBlocking<Unit> {
+        execute(
+            "INSERT INTO repos (id, full_name, owner, name, html_url) " +
+                "SELECT i, 'o/r' || i, 'o', 'r' || i, 'https://github.com/o/r' || i FROM generate_series(4, 1500) i"
+        )
+        connect().use { other ->
+            other.lockRepo(1)
+            SignalAggregationWorker(MeilisearchClient()).runCycle()
+        }
+        assertEquals("1001", query("SELECT MIN(id) FROM repos WHERE search_score IS NOT NULL"))
+        assertEquals("500", query("SELECT COUNT(*) FROM repos WHERE search_score IS NOT NULL"))
+    }
+
+    @Test
+    fun `the refresh job goes on after a locked repo`() = runBlocking<Unit> {
+        val json = headersOf(HttpHeaders.ContentType, "application/json")
+        val gitHub = MockEngine { request ->
+            val path = request.url.encodedPath
+            if (path.endsWith("/releases")) {
+                val releases = """[{"tag_name":"v1","published_at":"2026-12-01T00:00:00Z","assets":[{"name":"app.apk"}]}]"""
+                respond(releases, headers = json)
+            } else {
+                val name = path.substringAfterLast('/')
+                val repo = """{"id":${name.drop(1)},"name":"$name","full_name":"o/$name","owner":{"login":"o"},""" +
+                    """"html_url":"https://github.com/o/$name","stargazers_count":50}"""
+                respond(repo, headers = json)
+            }
+        }
+        val client = GitHubSearchClient(MeilisearchClient(), WindowsPackages(), engine = gitHub)
+        // The job starts with the oldest.
+        execute("UPDATE repos SET indexed_at = NOW() - INTERVAL '1 day' WHERE id = 1")
+        connect().use { other ->
+            other.lockRepo(1)
+            RepoRefreshWorker(client).processBatch()
+        }
+        assertEquals("0,50,50", query("SELECT string_agg(stars::text, ',' ORDER BY id) FROM repos"))
+    }
+
+    // pg_dump holds this lock on every table until the backup is done.
+    @Test
+    fun `migrations wait for a backup, however long it takes`() = runBlocking<Unit> {
+        connect().use { other ->
+            other.autoCommit = false
+            other.createStatement().use { it.execute("LOCK TABLE repos IN ACCESS SHARE MODE") }
+            val migrating = async(Dispatchers.IO) { DatabaseFactory.runMigrations() }
+            awaitBlocked()
+            delay(3_000)
+            assertEquals(1, blockedConnections())
+            other.commit()
+            migrating.await()
+        }
+    }
+
     private fun fetched(id: Long) = GitHubSearchClient.RepoWithRelease(
         repo = GitHubRepo(
             id, "r$id", "o/r$id", GitHubOwner("o"),
@@ -175,7 +267,7 @@ class LockedRepoIntegrationTest {
             if (!runCatching { DockerClientFactory.instance().isDockerAvailable }.getOrDefault(false)) return@lazy null
             PostgreSQLContainer("postgres:17-alpine").apply {
                 start()
-                Database.connect(jdbcUrl, "org.postgresql.Driver", username, password)
+                Database.connect(DatabaseFactory.hikari(jdbcUrl, username, password))
                 DatabaseFactory.runMigrations()
             }
         }
