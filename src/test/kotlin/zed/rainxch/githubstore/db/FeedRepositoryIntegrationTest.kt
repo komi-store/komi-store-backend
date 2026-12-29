@@ -530,6 +530,81 @@ class FeedRepositoryIntegrationTest {
         assertEquals(131, repo.stargazersCount)
     }
 
+    // Requests that refresh a repo wait for its row, so the job may only hold a
+    // few at a time. This connection stops it at the last repo to look.
+    @Test
+    fun `velocity frees the repos it is done with while it still runs`() {
+        val today = "(NOW() AT TIME ZONE 'UTC')::date"
+        seedSnapshots(repos = 500)
+        val postgres = container!!
+        DriverManager.getConnection(postgres.jdbcUrl, postgres.username, postgres.password).use { other ->
+            other.autoCommit = false
+            other.createStatement().use { it.execute("UPDATE repos SET stars = 1 WHERE id = 10500") }
+            runBlocking {
+                val run = async(Dispatchers.IO) { VelocityAggregationWorker().runOnce() }
+                withTimeout(20_000) { while (!isBlockedOnALock()) delay(50) }
+                val free = countRows("SELECT id FROM repos WHERE id > 10000 FOR UPDATE SKIP LOCKED")
+                other.commit()
+                assertEquals(true, run.await())
+                assertTrue(free >= 300, "only $free of 500 repos were free")
+            }
+        }
+        assertEquals(500, countRows("SELECT id FROM repos WHERE id > 10000 AND daily_stars = 5"))
+        assertEquals(500, countRows("SELECT 1 FROM repo_daily_snapshot WHERE snapshot_date = $today AND star_velocity_ewma > 0"))
+    }
+
+    // With the statistics of days ago the planner expects one row for today, and
+    // the job needs minutes instead of seconds.
+    @Test
+    fun `velocity tells the planner about the day's snapshot`() {
+        execute("ALTER TABLE repo_daily_snapshot SET (autovacuum_enabled = off)")
+        seedSnapshots(repos = 500)
+
+        assertEquals(true, runBlocking { VelocityAggregationWorker().runOnce() })
+
+        val plan = "EXPLAIN SELECT * FROM repo_daily_snapshot WHERE snapshot_date = (NOW() AT TIME ZONE 'UTC')::date"
+        val expectedRows = transaction {
+            val conn = TransactionManager.current().connection.connection as Connection
+            conn.createStatement().use { st ->
+                st.executeQuery(plan).use { rs ->
+                    rs.next()
+                    Regex("rows=(\\d+)").find(rs.getString(1))!!.groupValues[1].toInt()
+                }
+            }
+        }
+        assertTrue(expectedRows in 250..1_000, "the planner expects $expectedRows rows for today")
+    }
+
+    // Eight days of snapshots for repos that gain 5 stars a day. The planner's statistics
+    // stop at yesterday, as they do in production when the job starts.
+    private fun seedSnapshots(repos: Int) {
+        val today = "(NOW() AT TIME ZONE 'UTC')::date"
+        execute(
+            "INSERT INTO repos (id, full_name, owner, name, html_url) " +
+                "SELECT 10000 + i, 'o/r' || i, 'o', 'r' || i, 'https://github.com/o/r' || i FROM generate_series(1, $repos) i"
+        )
+        val snapshots = { days: String ->
+            "INSERT INTO repo_daily_snapshot (repo_id, snapshot_date, stars, download_count) " +
+                "SELECT 10000 + i, $today - d, 100 - 5 * d, 0 FROM generate_series(1, $repos) i, generate_series($days) d"
+        }
+        execute(snapshots("1, 7"))
+        execute("ANALYZE repo_daily_snapshot")
+        execute(snapshots("0, 0"))
+    }
+
+    private fun countRows(sql: String): Int {
+        val postgres = container!!
+        return DriverManager.getConnection(postgres.jdbcUrl, postgres.username, postgres.password).use { conn ->
+            conn.createStatement().use { st ->
+                st.executeQuery(sql).use { rs ->
+                    var rows = 0
+                    while (rs.next()) rows++
+                    rows
+                }
+            }
+        }
+    }
+
     private fun isBlockedOnALock(): Boolean {
         val postgres = container!!
         return DriverManager.getConnection(postgres.jdbcUrl, postgres.username, postgres.password).use { conn ->
