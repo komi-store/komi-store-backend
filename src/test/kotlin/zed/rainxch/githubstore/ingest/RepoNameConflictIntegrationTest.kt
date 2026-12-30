@@ -69,10 +69,11 @@ class RepoNameConflictIntegrationTest {
     }
 
     private val searchRequests = CopyOnWriteArrayList<String>()
+    @Volatile private var searchStatus = 202
     private val search = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0).apply {
         createContext("/") { exchange ->
             searchRequests += "${exchange.requestMethod} ${exchange.requestURI.path}"
-            exchange.sendResponseHeaders(202, -1)
+            exchange.sendResponseHeaders(searchStatus, -1)
             exchange.close()
         }
         start()
@@ -246,6 +247,28 @@ class RepoNameConflictIntegrationTest {
         assertEquals(1L, count("repos WHERE latest_release_tag = 'v1' AND id = 5"))
         val notMoved = query("SELECT id FROM repos WHERE indexed_at < NOW() - INTERVAL '1 hour'") { it.getLong(1) }
         assertEquals(listOf(4L), notMoved, "a rate limit says nothing about the repo, so it stays first")
+    }
+
+    @Test
+    fun `the refresh job deletes a repo that is gone and keeps one GitHub still has`() {
+        store(1, "a/gone")
+        store(2, "a/old-name")
+        onGitHub["b/new-name"] = 2
+
+        runBlocking { RepoRefreshWorker(client).processBatch() }
+
+        assertEquals(mapOf(2L to "a/old-name"), rows())
+        assertEquals(setOf("DELETE /indexes/repos/documents/1"), searchRequests.filter { it.startsWith("DELETE") }.toSet())
+    }
+
+    @Test
+    fun `a repo that is gone stays until the search index has deleted it`() {
+        store(1, "a/gone")
+        searchStatus = 503
+
+        runBlocking { RepoRefreshWorker(client).processBatch() }
+
+        assertEquals(mapOf(1L to "a/gone"), rows())
     }
 
     @Test

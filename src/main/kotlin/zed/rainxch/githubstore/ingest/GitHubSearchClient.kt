@@ -558,8 +558,17 @@ class GitHubSearchClient(
         }
         if (deleted == 0) return null
         val purged = purgeMeiliDoc(id)
-        log.info("Admin delete repo id={} (meiliPurged={})", id, purged)
+        log.info("Deleted repo id={} (meiliPurged={})", id, purged)
         return DeleteResult(id, purged)
+    }
+
+    // False when GitHub still has a public repo under this id. The search
+    // document goes first: once the row is deleted, nothing would try again.
+    internal suspend fun deleteIfGone(id: Long): Boolean {
+        if (fetchRepoById(id) != null) return false
+        check(purgeMeiliDoc(id)) { "the search index did not delete id $id" }
+        deleteRepoById(id)
+        return true
     }
 
     // Admin-only hard delete by full_name (the unique key). full_name is unique

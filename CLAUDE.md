@@ -108,7 +108,8 @@ Ktor app → GitHubSearchClient → GitHub API
 SearchMissWorker (disabled) — used to re-run missed queries, but raw queries
                               are no longer persisted (V6 privacy migration).
                               Class is kept as a stub; start() logs once and exits.
-RepoRefreshWorker (hourly)  — re-fetches passthrough repos by oldest indexed_at
+RepoRefreshWorker (hourly)  — re-fetches passthrough repos by oldest indexed_at,
+                              deletes those GitHub has under neither name nor id
 WindowsPackageWorker (every minute) — opens queued ZIP and MSIX files, 60 a minute
 
 feed-v2 rotation pipeline (all off the request path):

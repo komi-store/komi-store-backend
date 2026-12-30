@@ -122,12 +122,13 @@ class RepoRefreshWorker(
                         refreshed++
                     }
                     GitHubSearchClient.RefreshResult.Gone -> {
-                        // Mark indexed_at to now so we don't keep hammering the 404.
-                        // Real removal from Meili could be wired later; for now we
-                        // leave the Postgres row because events/repo_signals FK to it.
-                        touch(id)
+                        // Deleted or private now, unless GitHub still knows its id.
+                        if (githubSearch.deleteIfGone(id)) {
+                            log.info("Repo gone from GitHub, deleted: {} id={}", fullName, id)
+                        } else {
+                            touch(id)
+                        }
                         gone++
-                        log.info("Repo gone (404): {}", fullName)
                     }
                     GitHubSearchClient.RefreshResult.Archived -> {
                         touch(id)
