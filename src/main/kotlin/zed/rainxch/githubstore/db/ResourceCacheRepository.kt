@@ -74,7 +74,7 @@ open class ResourceCacheRepository {
 
     // Called after a 304 revalidation — body + etag unchanged, just push
     // fetched_at and expires_at forward so the next access treats it as fresh.
-    suspend fun refreshTtl(key: String, ttlSeconds: Long) {
+    open suspend fun refreshTtl(key: String, ttlSeconds: Long) {
         val now = OffsetDateTime.now()
         val expires = now.plusSeconds(ttlSeconds)
         newSuspendedTransaction(Dispatchers.IO) {

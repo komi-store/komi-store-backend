@@ -423,6 +423,7 @@ class GitHubSearchClient(
             if (nameMatch) add("in:name")
             add("stars:>=$minStars")
             add("fork:true")
+            add("is:public")
         }
         val response = githubGet("https://api.github.com/search/repositories", userToken) {
             // fork:true includes both forks and non-forks.
@@ -437,7 +438,9 @@ class GitHubSearchClient(
         }
 
         if (response.status != HttpStatusCode.OK) return emptyList()
-        return response.body<GitHubSearchResponse>().items
+        // What this returns is saved for everyone, so is:public alone isn't
+        // relied on: a user's token can read that user's private repos.
+        return response.body<GitHubSearchResponse>().items.filterNot { it.isPrivate }
     }
 
     // Fetches recent releases by following the Link: next header. Bounded at
@@ -484,6 +487,8 @@ class GitHubSearchClient(
         if (metaResponse.status.value == 451) return RefreshResult.Archived
         if (metaResponse.status != HttpStatusCode.OK) return RefreshResult.TransientFailure
         val repo = metaResponse.body<GitHubRepo>()
+        // Only the caller may see it, so it is answered without being saved.
+        if (repo.isPrivate) return if (userToken != null) RefreshResult.NoUsableRelease(repo) else RefreshResult.Gone
         if (repo.archived || repo.disabled) return RefreshResult.Archived
 
         val releases = fetchAllReleases(fullName, userToken)
@@ -880,6 +885,7 @@ data class GitHubRepo(
     val topics: List<String> = emptyList(),
     val archived: Boolean = false,
     val disabled: Boolean = false,
+    @SerialName("private") val isPrivate: Boolean = false,
     @SerialName("updated_at") val updatedAt: String? = null,
     @SerialName("created_at") val createdAt: String? = null,
     // R5/R13: last default-branch commit, distinct from updated_at (metadata change).
