@@ -246,21 +246,17 @@ fun Application.configureHTTP() {
             rateLimiter(limit = 60, refillPeriod = 1.minutes)
             requestKey(::forwardedFor)
         }
-        // Auth device-flow start: low volume (one per login attempt). 1/hr/IP
-        // (tightened 10× for direct-path abuse). One legitimate login per hour
-        // per device is plenty; a NAT'd household burns this quickly but the
-        // direct path is the fallback, not the primary, so the tradeoff favors
-        // the abuse-floor over the rare retry.
+        // Auth device-flow start: 5/hr/IP, so a failed or cancelled code can be
+        // retried. GitHub accepts only 50 code submissions per hour for the
+        // whole app, so the browser flow below has to carry most sign-ins.
         register(RateLimitName("auth-start")) {
-            rateLimiter(limit = 1, refillPeriod = 1.hours)
+            rateLimiter(limit = 5, refillPeriod = 1.hours)
             requestKey(::forwardedFor)
         }
-        // Auth device-flow poll: a real flow is ~180 polls over 15min at 5s
-        // intervals, so the floor cannot drop below ~200 without breaking
-        // every login. Kept at 200/hr/IP — `auth-start` is the chokepoint for
-        // abuse, since you can't poll without a device_code from start.
+        // Auth device-flow poll: a code that is never confirmed costs ~180 polls
+        // (15min at 5s intervals). 600/hr/IP leaves room for three of those.
         register(RateLimitName("auth-poll")) {
-            rateLimiter(limit = 200, refillPeriod = 1.hours)
+            rateLimiter(limit = 600, refillPeriod = 1.hours)
             requestKey(::forwardedFor)
         }
         // External match: client batches up to 25 candidates per call, each
@@ -286,21 +282,19 @@ fun Application.configureHTTP() {
             rateLimiter(limit = 30, refillPeriod = 1.minutes)
             requestKey(::forwardedFor)
         }
-        // OAuth state-registration: called by the website server before each
-        // user starts a login. 60/hr/IP gives the website plenty of headroom
-        // while capping a misconfigured or abusive caller. (The shared-secret
-        // check is the primary defence; the rate limit is the last-mile cap
-        // if the secret leaks.)
+        // OAuth state and exchange: only the website's worker calls these, and
+        // all its requests arrive from one Cloudflare address. The key is
+        // therefore the same for every user, so these limits are for everybody
+        // together. The worker limits each visitor, the shared secret is the
+        // real guard, and this only caps the damage if that secret leaks.
+        // Refilled every minute: with an hourly refill, one busy moment locks
+        // everybody out for the rest of the hour.
         register(RateLimitName("oauth-state")) {
-            rateLimiter(limit = 60, refillPeriod = 1.hours)
+            rateLimiter(limit = 120, refillPeriod = 1.minutes)
             requestKey(::forwardedFor)
         }
-        // OAuth code-for-token exchange: 30/hr/IP per the spec. Same shared-
-        // secret-first rationale as `oauth-state`. One legitimate login = one
-        // call, so 30/hr covers a busy server fronting multiple users behind
-        // a NAT.
         register(RateLimitName("oauth-exchange")) {
-            rateLimiter(limit = 30, refillPeriod = 1.hours)
+            rateLimiter(limit = 120, refillPeriod = 1.minutes)
             requestKey(::forwardedFor)
         }
         // OAuth handoff: public, brute-force defence only — 32-byte random

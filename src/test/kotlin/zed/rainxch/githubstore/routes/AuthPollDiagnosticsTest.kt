@@ -61,7 +61,7 @@ class AuthPollDiagnosticsTest {
             install(ContentNegotiation) { json(Json { ignoreUnknownKeys = true }) }
             install(RateLimit) {
                 // Tests focus on the route's logging + status-mapping behaviour;
-                // the production buckets (10/hr/IP start, 200/hr/IP poll) would
+                // the production buckets (5/hr/IP start, 600/hr/IP poll) would
                 // be flaky here and slow each test by ~minutes. Register the
                 // same bucket names with an unbounded ceiling so authRoutes
                 // wires up without changing under test.
