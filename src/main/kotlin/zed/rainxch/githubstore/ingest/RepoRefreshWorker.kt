@@ -1,6 +1,7 @@
 package zed.rainxch.githubstore.ingest
 
 import io.sentry.Sentry
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -99,7 +100,7 @@ class RepoRefreshWorker(
         }
     }
 
-    private suspend fun processBatch() {
+    internal suspend fun processBatch() {
         val candidates = pickOldest(batchSize)
         if (candidates.isEmpty()) {
             log.debug("No passthrough repos to refresh")
@@ -114,38 +115,47 @@ class RepoRefreshWorker(
         var failed = 0
 
         for ((id, fullName) in candidates) {
-            when (val result = githubSearch.refreshRepo(fullName)) {
-                is GitHubSearchClient.RefreshResult.Ok -> {
-                    githubSearch.persist(result.repo)
-                    refreshed++
+            try {
+                when (val result = githubSearch.refreshRepo(fullName)) {
+                    is GitHubSearchClient.RefreshResult.Ok -> {
+                        githubSearch.persist(result.repo)
+                        refreshed++
+                    }
+                    GitHubSearchClient.RefreshResult.Gone -> {
+                        // Mark indexed_at to now so we don't keep hammering the 404.
+                        // Real removal from Meili could be wired later; for now we
+                        // leave the Postgres row because events/repo_signals FK to it.
+                        touch(id)
+                        gone++
+                        log.info("Repo gone (404): {}", fullName)
+                    }
+                    GitHubSearchClient.RefreshResult.Archived -> {
+                        touch(id)
+                        archived++
+                        log.info("Repo archived, disabled or blocked: {}", fullName)
+                    }
+                    is GitHubSearchClient.RefreshResult.NoUsableRelease -> {
+                        touch(id)
+                        stale++
+                    }
+                    GitHubSearchClient.RefreshResult.TransientFailure -> {
+                        // Don't touch indexed_at so the next cycle retries.
+                        failed++
+                    }
                 }
-                GitHubSearchClient.RefreshResult.Gone -> {
-                    // Mark indexed_at to now so we don't keep hammering the 404.
-                    // Real removal from Meili could be wired later; for now we
-                    // leave the Postgres row because events/repo_signals FK to it.
-                    touch(id)
-                    gone++
-                    log.info("Repo gone (404): {}", fullName)
-                }
-                GitHubSearchClient.RefreshResult.Archived -> {
-                    touch(id)
-                    archived++
-                    log.info("Repo archived/disabled: {}", fullName)
-                }
-                is GitHubSearchClient.RefreshResult.NoUsableRelease -> {
-                    touch(id)
-                    stale++
-                }
-                GitHubSearchClient.RefreshResult.TransientFailure -> {
-                    // Don't touch indexed_at so the next cycle retries.
-                    failed++
-                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                failed++
+                log.warn("Could not refresh {}: {}", fullName, e.message)
+                Sentry.captureException(e)
+                moveToBack(id, fullName)
             }
             delay(pacePerRepo)
         }
 
         log.info(
-            "Refresh cycle done: {} refreshed, {} gone, {} archived, {} no-release, {} transient-fail",
+            "Refresh cycle done: {} refreshed, {} gone, {} archived, {} no-release, {} failed",
             refreshed, gone, archived, stale, failed,
         )
     }
@@ -182,8 +192,19 @@ class RepoRefreshWorker(
         out
     }
 
+    // Otherwise a repo that fails every time takes a slot of every cycle. A row
+    // that is still locked can't be moved, so it stays first and is tried again.
+    private fun moveToBack(id: Long, fullName: String) {
+        try {
+            touch(id)
+        } catch (e: Exception) {
+            log.warn("Could not move {} to the back of the queue: {}", fullName, e.message)
+        }
+    }
+
     private fun touch(repoId: Long) {
         transaction {
+            maxAttempts = 1
             val conn = TransactionManager.current().connection.connection as java.sql.Connection
             conn.prepareStatement("UPDATE repos SET indexed_at = ? WHERE id = ?").use { ps ->
                 ps.setObject(1, OffsetDateTime.now())

@@ -13,6 +13,7 @@ import org.slf4j.LoggerFactory
 import zed.rainxch.githubstore.db.MeiliScoreUpdate
 import zed.rainxch.githubstore.db.MeilisearchClient
 import zed.rainxch.githubstore.ranking.SearchScore
+import java.sql.SQLException
 import java.time.OffsetDateTime
 import kotlin.time.Duration.Companion.minutes
 import kotlin.time.Duration.Companion.seconds
@@ -218,8 +219,14 @@ class SignalAggregationWorker(
                 // E6 telemetry kill. download_count is the live install proxy.
                 ScoredRepo(row.id, SearchScore.compute(row.stars, row.downloads, row.days))
             }
-            writeChunkScores(chunkScored)
-            scored.addAll(chunkScored)
+            try {
+                writeChunkScores(chunkScored)
+                scored.addAll(chunkScored)
+            } catch (e: SQLException) {
+                // One locked repo fails its chunk. The next cycle writes it.
+                log.warn("Scores of {} repos not saved: {}", chunkScored.size, e.message)
+                Sentry.captureException(e)
+            }
             if (chunk.size < chunkSize) break
             offset += chunkSize
         }

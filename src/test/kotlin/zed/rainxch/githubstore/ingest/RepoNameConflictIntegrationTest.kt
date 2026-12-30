@@ -42,6 +42,9 @@ class RepoNameConflictIntegrationTest {
     private var idAnswer: (() -> HttpStatusCode)? = null
     private val askedIds = CopyOnWriteArrayList<Long>()
 
+    // Status and message for names GitHub answers with an error.
+    private val refusals = mutableMapOf<String, Pair<HttpStatusCode, String>>()
+
     private val gitHub = MockEngine { request ->
         val path = request.url.encodedPath
         val json = headersOf(HttpHeaders.ContentType, "application/json")
@@ -55,7 +58,11 @@ class RepoNameConflictIntegrationTest {
             idAnswer?.let { return@MockEngine respond("""{"message":"no"}""", it(), json) }
             onGitHub.entries.firstOrNull { it.value == id }
         } else {
-            onGitHub.entries.firstOrNull { it.key == path.removePrefix("/repos/") }
+            val name = path.removePrefix("/repos/")
+            refusals[name]?.let { (status, message) ->
+                return@MockEngine respond("""{"message":"$message"}""", status, json)
+            }
+            onGitHub.entries.firstOrNull { it.key == name }
         }
         if (repo == null) respond("""{"message":"Not Found"}""", HttpStatusCode.NotFound, json)
         else respond(repoJson(repo.value, repo.key), HttpStatusCode.OK, json)
@@ -214,6 +221,31 @@ class RepoNameConflictIntegrationTest {
         assertEquals(listOf("a/broken"), failed)
         assertEquals(mapOf(1L to "a/one", 2L to "a/broken", 3L to "a/three"), rows())
         assertEquals(2L, count("repos WHERE latest_release_tag = 'v1' AND id IN (1, 3)"))
+    }
+
+    @Test
+    fun `the refresh job moves a repo it can't refresh to the back and goes on`() {
+        store(1, "a/recreated")
+        store(2, "a/against-law")
+        store(3, "a/against-terms")
+        store(4, "a/rate-limited")
+        store(5, "a/fine")
+        sql("UPDATE repos SET indexed_at = NOW() - INTERVAL '10 days' + id * INTERVAL '1 day'")
+        onGitHub["a/recreated"] = 10
+        val legalReasons = HttpStatusCode(451, "Unavailable For Legal Reasons")
+        idAnswer = { legalReasons }
+        refusals["a/against-law"] = legalReasons to "Repository access blocked"
+        refusals["a/against-terms"] = HttpStatusCode.Forbidden to "Repository access blocked"
+        refusals["a/rate-limited"] = HttpStatusCode.Forbidden to "You have exceeded a secondary rate limit"
+        onGitHub["a/fine"] = 5
+
+        runBlocking { RepoRefreshWorker(client).processBatch() }
+
+        assertEquals(listOf(1L), askedIds.toList())
+        assertEquals("a/recreated", rows()[1])
+        assertEquals(1L, count("repos WHERE latest_release_tag = 'v1' AND id = 5"))
+        val notMoved = query("SELECT id FROM repos WHERE indexed_at < NOW() - INTERVAL '1 hour'") { it.getLong(1) }
+        assertEquals(listOf(4L), notMoved, "a rate limit says nothing about the repo, so it stays first")
     }
 
     @Test
