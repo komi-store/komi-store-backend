@@ -376,7 +376,7 @@ class GitHubSearchClient(
         windowsPackages: Boolean,
         fileDeadline: TimeMark? = null,
     ): RepoWithRelease? {
-        val releases = fetchAllReleases(repo.fullName, userToken)
+        val releases = fetchAllReleases(repo.fullName, userToken) ?: return null
         val found = withReleaseInfo(repo, releases) {
             when {
                 !windowsPackages -> WindowsPackageLookup(found = null, isComplete = false)
@@ -450,9 +450,16 @@ class GitHubSearchClient(
     // 3 pages (300 releases) — the long tail of older download counts past
     // that is rounding noise for ranking, and the cap keeps a single cold
     // query from dispatching ~50 GitHub API calls per candidate.
-    private suspend fun fetchAllReleases(fullName: String, userToken: String? = null): List<GitHubRelease> {
+    //
+    // Null when GitHub doesn't answer the first page: that says nothing about
+    // whether the repo has releases.
+    private suspend fun fetchAllReleases(
+        fullName: String,
+        userToken: String? = null,
+        perPage: Int = 100,
+    ): List<GitHubRelease>? {
         val out = mutableListOf<GitHubRelease>()
-        var url: String? = "https://api.github.com/repos/$fullName/releases?per_page=100"
+        var url: String? = "https://api.github.com/repos/$fullName/releases?per_page=$perPage"
         var pages = 0
         while (url != null && pages < 3) {
             try {
@@ -465,7 +472,7 @@ class GitHubSearchClient(
                 break
             }
         }
-        return out
+        return out.takeIf { pages > 0 }
     }
 
     private val linkNextRegex = Regex("""<([^>]+)>;\s*rel="next"""")
@@ -492,7 +499,10 @@ class GitHubSearchClient(
         if (repo.isPrivate) return if (userToken != null) RefreshResult.NoUsableRelease(repo) else RefreshResult.Gone
         if (repo.archived || repo.disabled) return RefreshResult.Archived
 
+        // GitHub times out on 100 releases when they hold very many files.
         val releases = fetchAllReleases(fullName, userToken)
+            ?: fetchAllReleases(fullName, userToken, perPage = 30)
+            ?: return RefreshResult.TransientFailure
         val refreshed = withReleaseInfo(repo, releases) { windowsPackageFinder.find(releases, check = true) }
             ?: return RefreshResult.NoUsableRelease(repo)
         return RefreshResult.Ok(refreshed)
