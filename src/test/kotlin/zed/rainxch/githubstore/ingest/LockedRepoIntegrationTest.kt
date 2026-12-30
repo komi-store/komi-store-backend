@@ -149,7 +149,8 @@ class LockedRepoIntegrationTest {
             val saving = async { client.ingest(listOf(fetched(1), fetched(2), fetched(3))) }
             awaitBlocked()
             assertEquals("50", query("SELECT stars FROM repos WHERE id = 1 FOR UPDATE NOWAIT"))
-            assertEquals(2, saving.await())
+            // One wait of 2.5 seconds, not one for each of Exposed's three attempts.
+            assertEquals(2, withTimeout(5_000) { saving.await() })
         }
         assertEquals("50,0,50", query("SELECT string_agg(stars::text, ',' ORDER BY id) FROM repos"))
     }
@@ -222,8 +223,11 @@ class LockedRepoIntegrationTest {
             other.createStatement().use { it.execute("LOCK TABLE repos IN ACCESS SHARE MODE") }
             val migrating = async(Dispatchers.IO) { DatabaseFactory.runMigrations() }
             awaitBlocked()
+            val waitingSince = "SELECT xact_start FROM pg_stat_activity WHERE wait_event_type = 'Lock'"
+            val first = query(waitingSince)
             delay(3_000)
-            assertEquals(1, blockedConnections())
+            // After a timeout, Exposed's next attempt would be waiting by now.
+            assertEquals(first, query(waitingSince))
             other.commit()
             migrating.await()
         }

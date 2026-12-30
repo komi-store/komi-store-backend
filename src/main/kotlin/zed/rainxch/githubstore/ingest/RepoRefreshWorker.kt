@@ -132,7 +132,7 @@ class RepoRefreshWorker(
                     GitHubSearchClient.RefreshResult.Archived -> {
                         touch(id)
                         archived++
-                        log.info("Repo archived/disabled: {}", fullName)
+                        log.info("Repo archived, disabled or blocked: {}", fullName)
                     }
                     is GitHubSearchClient.RefreshResult.NoUsableRelease -> {
                         touch(id)
@@ -148,6 +148,7 @@ class RepoRefreshWorker(
             } catch (e: Exception) {
                 failed++
                 log.warn("Could not refresh {}: {}", fullName, e.message)
+                Sentry.captureException(e)
                 moveToBack(id, fullName)
             }
             delay(pacePerRepo)

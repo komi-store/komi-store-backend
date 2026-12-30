@@ -225,6 +225,7 @@ class SignalAggregationWorker(
             } catch (e: SQLException) {
                 // One locked repo fails its chunk. The next cycle writes it.
                 log.warn("Scores of {} repos not saved: {}", chunkScored.size, e.message)
+                Sentry.captureException(e)
             }
             if (chunk.size < chunkSize) break
             offset += chunkSize

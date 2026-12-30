@@ -7,6 +7,7 @@ import io.ktor.client.engine.cio.*
 import io.ktor.client.plugins.*
 import io.ktor.client.plugins.contentnegotiation.*
 import io.ktor.client.request.*
+import io.ktor.client.statement.bodyAsText
 import io.ktor.http.*
 import io.ktor.serialization.kotlinx.json.*
 import io.sentry.Sentry
@@ -483,8 +484,12 @@ class GitHubSearchClient(
             return RefreshResult.TransientFailure
         }
         if (metaResponse.status == HttpStatusCode.NotFound) return RefreshResult.Gone
-        // Blocked for legal reasons, which rarely ends.
+        // Blocked by GitHub, which rarely ends: 451 for legal reasons, 403 for
+        // breaking its terms. A rate limit answers 403 too.
         if (metaResponse.status.value == 451) return RefreshResult.Archived
+        if (metaResponse.status == HttpStatusCode.Forbidden && "access blocked" in metaResponse.bodyAsText()) {
+            return RefreshResult.Archived
+        }
         if (metaResponse.status != HttpStatusCode.OK) return RefreshResult.TransientFailure
         val repo = metaResponse.body<GitHubRepo>()
         // Only the caller may see it, so it is answered without being saved.
