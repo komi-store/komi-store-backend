@@ -118,9 +118,10 @@ class MeilisearchClient(
     // stale row's search doc after its Postgres row is removed; without it a
     // deleted/recreated repo's old id lingers in search and 404s on lookup.
     suspend fun deleteDocument(id: Long) {
-        client.delete("$url/indexes/$indexName/documents/$id") {
+        val response = client.delete("$url/indexes/$indexName/documents/$id") {
             header("Authorization", "Bearer $apiKey")
         }
+        check(response.status.isSuccess()) { "Meilisearch answered ${response.status.value}" }
     }
 
     suspend fun isHealthy(): Boolean = try {
