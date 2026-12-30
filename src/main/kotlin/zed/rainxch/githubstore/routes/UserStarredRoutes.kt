@@ -30,8 +30,6 @@ fun Route.userStarredRoutes(resourceClient: GitHubResourceClient) {
         val page = (call.request.queryParameters["page"]?.toIntOrNull() ?: 1).coerceIn(1, 50)
         val perPage = (call.request.queryParameters["per_page"]?.toIntOrNull() ?: 30).coerceIn(1, 100)
 
-        val userToken = call.request.headers["X-GitHub-Token"]?.takeIf { it.isNotBlank() }
-
         val cacheKey = "user-starred:$username?sort=$sort&dir=$direction&page=$page&pp=$perPage"
         val upstreamUrl =
             "https://api.github.com/users/$username/starred" +
@@ -45,7 +43,8 @@ fun Route.userStarredRoutes(resourceClient: GitHubResourceClient) {
         val result = resourceClient.fetchCached(
             cacheKey = cacheKey,
             upstreamUrl = upstreamUrl,
-            userToken = userToken,
+            // Users with a private profile see their own stars, others don't.
+            userToken = null,
             ttlSeconds = ttlSeconds,
         )
 

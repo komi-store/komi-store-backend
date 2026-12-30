@@ -12,8 +12,6 @@ fun Route.userRoutes(resourceClient: GitHubResourceClient) {
         val username = GitHubIdentifiers.validOwner(call.parameters["username"])
             ?: return@get call.respond(HttpStatusCode.BadRequest, mapOf("error" to "invalid_owner"))
 
-        val userToken = call.request.headers["X-GitHub-Token"]?.takeIf { it.isNotBlank() }
-
         // GitHub user/org profiles rarely change meaningfully. Long TTL +
         // aggressive edge caching means a popular maintainer's profile
         // (e.g., `sindresorhus`) gets fetched once a week per backend and
@@ -25,7 +23,8 @@ fun Route.userRoutes(resourceClient: GitHubResourceClient) {
         val result = resourceClient.fetchCached(
             cacheKey = cacheKey,
             upstreamUrl = upstreamUrl,
-            userToken = userToken,
+            // GitHub shows users more of their own profile than everyone may see.
+            userToken = null,
             ttlSeconds = ttlSeconds,
         )
 

@@ -9,6 +9,10 @@ import io.ktor.client.statement.*
 import io.ktor.http.*
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import org.slf4j.LoggerFactory
 import zed.rainxch.githubstore.db.ResourceCacheRepository
 import zed.rainxch.githubstore.util.FeatureFlags
@@ -119,8 +123,40 @@ class GitHubResourceClient(
         }
     }
 
+    // Rows under the older suffix `|authed` were stored without mayBeShared and
+    // must not be read again.
     private fun effectiveCacheKey(cacheKey: String, userToken: String?): String =
-        if (userToken != null) "$cacheKey|authed" else "$cacheKey|anon"
+        if (userToken != null) "$cacheKey|signed-in" else "$cacheKey|anon"
+
+    // A stored answer goes to every caller, and the routes let the CDN keep it,
+    // but a user's token can also read private repos.
+    private suspend fun mayBeShared(upstreamUrl: String, body: String, headers: Headers, userToken: String?): Boolean {
+        if (PRIVATE.containsMatchIn(body)) return false
+        // The server's own tokens have the scope public_repo only.
+        if (userToken == null || !readsPrivateRepos(headers)) return true
+        // Release lists and READMEs don't say that their repo is private. The key
+        // `repo:` can't answer it: that entry stays fresh for a day.
+        val repo = PART_OF_REPO.find(upstreamUrl)?.groupValues?.get(1) ?: return true
+        return fetchCached(
+            cacheKey = "public:$repo",
+            upstreamUrl = "https://api.github.com/repos/$repo",
+            userToken = userToken,
+            ttlSeconds = 600L,
+        ) is Result.Hit
+    }
+
+    // GitHub names the scopes of a classic or OAuth token. For other kinds of
+    // token, and with a 304, it names none and the answer stays unknown.
+    private fun readsPrivateRepos(headers: Headers): Boolean =
+        headers["X-OAuth-Scopes"].orEmpty().split(",").any { it.trim() in setOf("", "repo") }
+
+    // Whoever can push to a repo also gets its unpublished releases. That goes for
+    // some of the server's own tokens too.
+    private fun withoutDrafts(body: String): String {
+        if (!DRAFT.containsMatchIn(body)) return body
+        val releases = Json.parseToJsonElement(body) as? JsonArray ?: return body
+        return JsonArray(releases.filterNot { (it as? JsonObject)?.get("draft") == JsonPrimitive(true) }).toString()
+    }
 
     private suspend fun fetchFromUpstream(
         cacheKey: String,
@@ -182,13 +218,21 @@ class GitHubResourceClient(
 
         // 304 Not Modified — body unchanged, just bump TTL and serve cached.
         if (status == 304 && existingBody != null) {
+            // Unchanged doesn't mean that the repo is still public.
+            if (!mayBeShared(upstreamUrl, existingBody, response.headers, userToken)) {
+                return Result.UpstreamError("not_public")
+            }
             cacheRepository.refreshTtl(cacheKey, ttlSeconds)
             return Result.Hit(existingBody, existingStatus ?: 200, existingContentType ?: contentType)
         }
 
         // 200-299: fresh body, cache it.
         if (response.status.isSuccess()) {
-            val body = response.bodyAsText()
+            val body = withoutDrafts(response.bodyAsText())
+            if (!mayBeShared(upstreamUrl, body, response.headers, userToken)) {
+                // On a 5xx the app asks GitHub itself, with the user's own token.
+                return Result.UpstreamError("not_public")
+            }
             cacheRepository.put(
                 key = cacheKey,
                 body = body,
@@ -306,5 +350,11 @@ class GitHubResourceClient(
         data class StaleFallback(val body: String, val status: Int, val contentType: String) : Result()
         data class NegativeHit(val status: Int) : Result()
         data class UpstreamError(val message: String) : Result()
+    }
+
+    private companion object {
+        val PRIVATE = Regex(""""private"\s*:\s*true""")
+        val DRAFT = Regex(""""draft"\s*:\s*true""")
+        val PART_OF_REPO = Regex("""^https://api\.github\.com/repos/([^/]+/[^/?]+)/""")
     }
 }
